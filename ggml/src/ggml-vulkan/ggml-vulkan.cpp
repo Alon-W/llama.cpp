@@ -4257,8 +4257,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 device->subgroup_min_size <= 16u && device->subgroup_max_size >= 16u) {
                 gdn_subgroup_size = 16u;
             }
-            const bool gdn_packed_rows = S_V == 128u && device->vendor_id == VK_VENDOR_ID_NVIDIA &&
-                gdn_subgroup_size == 32u && device->subgroup_arithmetic && device->subgroup_clustered;
+            const bool gdn_packed_rows = S_V == 128u &&
+                ((device->vendor_id == VK_VENDOR_ID_NVIDIA && gdn_subgroup_size == 32u) ||
+                 (device->vendor_id == VK_VENDOR_ID_AMD && device->architecture == AMD_RDNA2 && gdn_subgroup_size == 64u)) &&
+                device->subgroup_arithmetic && device->subgroup_clustered;
             uint32_t lanes_per_column;
             if (device->vendor_id == VK_VENDOR_ID_INTEL) {
                 // Intel Xe: full-width reduction (min rows/lane) ~10x over the COLS_PER_WG=8 rule.
