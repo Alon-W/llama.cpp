@@ -1133,14 +1133,14 @@ void llama_model_dflash::graph_inkling2::build_draft_inkling2() {
 
     ggml_tensor * logits = nullptr;
     for (int64_t b = 0; b < n_blocks; ++b) {
-        ggml_tensor * f_b   = ggml_view_2d(ctx0, f_rnn, n_embd, 1, f_rnn->nb[1], b*f_rnn->nb[1]);
+        ggml_tensor * f_b   = ggml_cont(ctx0, ggml_view_2d(ctx0, f_rnn, n_embd, 1, f_rnn->nb[1], b*f_rnn->nb[1]));
         ggml_tensor * state = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, rank, 1), 0.0f);
         ggml_tensor * prev  = anchor_tok[b];
         ggml_tensor * blk   = nullptr;
         for (int64_t i = 1; i < bd; ++i) {
             ggml_tensor * h_i = ggml_view_2d(ctx0, h, n_embd, 1, h->nb[1], (b*bd + i)*h->nb[1]);
             ggml_tensor * z = ggml_concat(ctx0, ggml_concat(ctx0, state, ggml_get_rows(ctx0, model.dspark_markov_w1, prev), 0),
-                                                ggml_concat(ctx0, ggml_cont(ctx0, h_i), ggml_cont(ctx0, f_b), 0), 0);
+                                                ggml_concat(ctx0, ggml_cont(ctx0, h_i), f_b, 0), 0);
             ggml_tensor * g = ggml_add(ctx0, ggml_mul_mat(ctx0, model.dspark_joint_proj, z), model.dspark_joint_proj_b); // [3R, 1]
 
             const auto chunk = [&](int64_t k) {
@@ -1156,13 +1156,16 @@ void llama_model_dflash::graph_inkling2::build_draft_inkling2() {
             l = ggml_view_2d(ctx0, l, n_vocab, 1, l->nb[1], 0);                        // the padded head rows are not tokens
             if (softcap > 0.0f) {
                 l = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, l, 1.0f/softcap)), softcap);
+            } else {
+                l = ggml_cont(ctx0, l);
             }
-            l = ggml_cont(ctx0, l);
             if (i == 1) {
                 blk = l; // the anchor row: unread, filled with the first draft's logits
             }
             blk = ggml_concat(ctx0, blk, l, 1);
-            prev = ggml_argmax(ctx0, l);
+            if (i + 1 < bd) {
+                prev = ggml_argmax(ctx0, l);
+            }
         }
         logits = logits ? ggml_concat(ctx0, logits, blk, 1) : blk;
     }
