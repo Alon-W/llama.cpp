@@ -780,6 +780,47 @@ ACC_TYPE mmq_dot_product(const uint ib_a) {
 }
 #endif
 
+#if defined(DATA_A_IQ1_S)
+void block_a_to_shmem(const uint buf_ib, const uint ib, const uint iqs, const bool is_in_bounds) {
+    if (is_in_bounds) {
+        const uint ib_k = ib / 8;
+        const uint ib32 = ib % 8;
+        const uint qh = data_a[ib_k].qh[ib32];
+        const uint qs = uint(data_a[ib_k].qs[4 * ib32 + iqs]);
+        const uint hi = bitfieldExtract(qh, 3 * int(iqs), 3);
+        const int32_t grid = int32_t(iq1s_grid_gpu[qs | (hi << 8)]);
+        buf_a[buf_ib].qs[2 * iqs    ] = (grid >> 0) & 0x0F0F0F0F;
+        buf_a[buf_ib].qs[2 * iqs + 1] = (grid >> 4) & 0x0F0F0F0F;
+        if (iqs == 0) {
+            const float delta = ((qh & 0x8000) != 0) ? -IQ1S_DELTA : IQ1S_DELTA;
+            const float dl = float(data_a[ib_k].d) * float(2 * bitfieldExtract(qh, 12, 3) + 1);
+            buf_a[buf_ib].d = FLOAT_TYPEV2(dl, dl * (delta - 1.0f));
+        }
+    } else {
+        buf_a[buf_ib].qs[2 * iqs    ] = 0;
+        buf_a[buf_ib].qs[2 * iqs + 1] = 0;
+        if (iqs == 0) {
+            buf_a[buf_ib].d = FLOAT_TYPEV2(0.0f);
+        }
+    }
+}
+
+void block_a_to_registers(const uint reg_ib, const uint buf_ib) {
+    cache_a[reg_ib].d = buf_a[buf_ib].d;
+    [[unroll]] for (uint iqs = 0; iqs < 8; iqs++) {
+        cache_a[reg_ib].qs[iqs] = buf_a[buf_ib].qs[iqs];
+    }
+}
+
+ACC_TYPE mmq_dot_product(const uint ib_a) {
+    int32_t q_sum = 0;
+    [[unroll]] for (uint iqs = 0; iqs < 8; iqs++) {
+        q_sum += dotPacked4x8EXT(cache_a[ib_a].qs[iqs], cache_b.qs[iqs]);
+    }
+    return ACC_TYPE(float(cache_a[ib_a].d.x) * float(cache_b.ds.x) * float(q_sum) + float(cache_a[ib_a].d.y) * float(cache_b.ds.y));
+}
+#endif
+
 void block_b_to_shmem(const uint buf_ib, const uint ib, const uint iqs, const bool is_in_bounds) {
     if (is_in_bounds) {
         const uint ib_outer = ib / 4;
