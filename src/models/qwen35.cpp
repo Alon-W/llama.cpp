@@ -669,8 +669,27 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
     // so one router image can prune one Qwen3.5 model and leave another alone.
     const int64_t topk = [&]() -> int64_t {
         const char * e = getenv("LLAMA_MTP_HEAD_TOPK");
+        if (!e || !*e) { return 0; }
+        std::string s(e);
+        if (s.find('=') != std::string::npos) {
+            size_t pos = 0;
+            while (pos < s.size()) {
+                size_t next = s.find(',', pos);
+                std::string tok = s.substr(pos, next == std::string::npos ? std::string::npos : next - pos);
+                size_t eq = tok.find('=');
+                if (eq != std::string::npos) {
+                    std::string pat = tok.substr(0, eq);
+                    if (pat.empty() || model.name.find(pat) != std::string::npos) {
+                        return atoll(tok.c_str() + eq + 1);
+                    }
+                }
+                if (next == std::string::npos) { break; }
+                pos = next + 1;
+            }
+            return 0;
+        }
         const char * m = getenv("LLAMA_MTP_HEAD_TOPK_MATCH");
-        if (!e || (m && model.name.find(m) == std::string::npos)) { return 0; }
+        if (m && model.name.find(m) == std::string::npos) { return 0; }
         return atoll(e);
     }();
     if (topk > 0 && topk < head_w->ne[1] && loras->empty()) {
