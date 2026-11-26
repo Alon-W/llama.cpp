@@ -821,6 +821,51 @@ ACC_TYPE mmq_dot_product(const uint ib_a) {
 }
 #endif
 
+#if defined(DATA_A_NVFP4)
+void block_a_to_shmem(const uint buf_ib, const uint ib, const uint iqs, const bool is_in_bounds) {
+    if (is_in_bounds) {
+        const uint ib_k = ib / 2u;
+        const uint ib32 = ib & 1u;
+        const uint sub = ib32 * 2u + (iqs >> 1);
+        const uint w = iqs & 1u;
+        const uint32_t qs = data_a_packed32[ib_k].qs[sub * 2u + w];
+        const u8vec4 i_a0 = unpack8( qs       & 0x0F0F0F0F);
+        const u8vec4 i_a1 = unpack8((qs >> 4) & 0x0F0F0F0F);
+        const uint dst_base = (iqs >> 1) * 4u + w;
+        buf_a[buf_ib].qs[dst_base     ] = pack32(i8vec4(kvalues_mxfp4[i_a0.x], kvalues_mxfp4[i_a0.y], kvalues_mxfp4[i_a0.z], kvalues_mxfp4[i_a0.w]));
+        buf_a[buf_ib].qs[dst_base + 2u] = pack32(i8vec4(kvalues_mxfp4[i_a1.x], kvalues_mxfp4[i_a1.y], kvalues_mxfp4[i_a1.z], kvalues_mxfp4[i_a1.w]));
+        if (iqs == 0) {
+            buf_a[buf_ib].d = FLOAT_TYPEV2(
+                ue4m3_to_fp32(data_a[ib_k].d[ib32 * 2u     ]) * 0.5f,
+                ue4m3_to_fp32(data_a[ib_k].d[ib32 * 2u + 1u]) * 0.5f);
+        }
+    } else {
+        const uint dst_base = (iqs >> 1) * 4u + (iqs & 1u);
+        buf_a[buf_ib].qs[dst_base     ] = 0;
+        buf_a[buf_ib].qs[dst_base + 2u] = 0;
+        if (iqs == 0) {
+            buf_a[buf_ib].d = FLOAT_TYPEV2(0.0f);
+        }
+    }
+}
+
+void block_a_to_registers(const uint reg_ib, const uint buf_ib) {
+    cache_a[reg_ib].d = buf_a[buf_ib].d;
+    [[unroll]] for (uint iqs = 0; iqs < 8; iqs++) {
+        cache_a[reg_ib].qs[iqs] = buf_a[buf_ib].qs[iqs];
+    }
+}
+
+ACC_TYPE mmq_dot_product(const uint ib_a) {
+    int32_t q_sum0 = 0, q_sum1 = 0;
+    [[unroll]] for (uint iqs = 0; iqs < 4; iqs++) {
+        q_sum0 += dotPacked4x8EXT(cache_a[ib_a].qs[iqs],     cache_b.qs[iqs]);
+        q_sum1 += dotPacked4x8EXT(cache_a[ib_a].qs[iqs + 4], cache_b.qs[iqs + 4]);
+    }
+    return ACC_TYPE(float(cache_b.ds.x) * (float(cache_a[ib_a].d.x) * float(q_sum0) + float(cache_a[ib_a].d.y) * float(q_sum1)));
+}
+#endif
+
 void block_b_to_shmem(const uint buf_ib, const uint ib, const uint iqs, const bool is_in_bounds) {
     if (is_in_bounds) {
         const uint ib_outer = ib / 4;
