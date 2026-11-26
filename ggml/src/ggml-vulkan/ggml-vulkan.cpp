@@ -1260,6 +1260,14 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
         result.row_split  = 4;
         result.block_rows = 16;
         result.block_cols = 64;
+    } else if (is_rdna2 && n_rows >= 64 && hsk == 256 && hsv == 256) {
+        // RDNA2 dGPU, batches at head size 256 (Qwen3.5/3.8 prefill): wave32 32x16 blocks with row split 4.
+        // 6.54 -> 8.63 TFLOPS (+32%) at kv=16384, 6.68 -> 8.73 TFLOPS (+31%) at kv=4096.
+        result.subgroup_size  = 32;
+        result.workgroup_size = 128;
+        result.row_split      = 4;
+        result.block_rows     = 32;
+        result.block_cols     = 16;
     }
 
     const uint32_t D_lsb = D ^ (D & (D-1));  // extract lowest set bit
