@@ -237,6 +237,27 @@ FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint iqs) {
 
     return FLOAT_TYPE(float(cache_b_ds.x) * (float(dm.x) * float(sum_d) - float(dm.y) * float(sum_m)));
 }
+#define HAS_MMVQ_COLS
+void mmvq_dot_product_cols(const uint ib_a, const uint iqs, inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint row_idx) {
+    const i32vec4 qs_a = repack4(ib_a, iqs * 4);
+    const uint8_t scale = get_scale(ib_a, iqs * 4);
+    const vec2 dm = vec2(get_dm(ib_a));
+    const int32_t scale_d = int32_t(scale & 0xF);
+    const int32_t scale_m = int32_t(scale >> 4) * 0x01010101;
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        int32_t sum_d = 0;
+        int32_t sum_m = 0;
+        sum_d += dotPacked4x8EXT(qs_a.x, cache_b_qs_cols[j][0]) * scale_d;
+        sum_m += dotPacked4x8EXT(scale_m, cache_b_qs_cols[j][0]);
+        sum_d += dotPacked4x8EXT(qs_a.y, cache_b_qs_cols[j][1]) * scale_d;
+        sum_m += dotPacked4x8EXT(scale_m, cache_b_qs_cols[j][1]);
+        sum_d += dotPacked4x8EXT(qs_a.z, cache_b_qs_cols[j][2]) * scale_d;
+        sum_m += dotPacked4x8EXT(scale_m, cache_b_qs_cols[j][2]);
+        sum_d += dotPacked4x8EXT(qs_a.w, cache_b_qs_cols[j][3]) * scale_d;
+        sum_m += dotPacked4x8EXT(scale_m, cache_b_qs_cols[j][3]);
+        temp[j][row_idx] += FLOAT_TYPE(float(cache_b_ds_cols[j].x) * (float(dm.x) * float(sum_d) - float(dm.y) * float(sum_m)));
+    }
+}
 #endif
 
 #if defined(DATA_A_Q3_K)
@@ -308,6 +329,19 @@ FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint iqs) {
 
     return FLOAT_TYPE(float(cache_b_ds.x) * d_scale * float(q_sum));
 }
+#define HAS_MMVQ_COLS
+void mmvq_dot_product_cols(const uint ib_a, const uint iqs, inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint row_idx) {
+    const i32vec4 qs_a = repack4(ib_a, iqs * 4);
+    const float d_scale = get_d_scale(ib_a, iqs * 4);
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        int32_t q_sum = 0;
+        q_sum += dotPacked4x8EXT(qs_a.x, cache_b_qs_cols[j][0]);
+        q_sum += dotPacked4x8EXT(qs_a.y, cache_b_qs_cols[j][1]);
+        q_sum += dotPacked4x8EXT(qs_a.z, cache_b_qs_cols[j][2]);
+        q_sum += dotPacked4x8EXT(qs_a.w, cache_b_qs_cols[j][3]);
+        temp[j][row_idx] += FLOAT_TYPE(float(cache_b_ds_cols[j].x) * d_scale * float(q_sum));
+    }
+}
 #endif
 
 #if defined(DATA_A_Q4_K) || defined(DATA_A_Q5_K)
@@ -378,6 +412,19 @@ FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint iqs) {
 
     return FLOAT_TYPE(float(cache_b_ds.x) * float(dm_scale.x) * float(q_sum) - float(dm_scale.y) * float(cache_b_ds.y / 2));
 }
+#define HAS_MMVQ_COLS
+void mmvq_dot_product_cols(const uint ib_a, const uint iqs, inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint row_idx) {
+    const i32vec4 qs_a = repack4(ib_a, iqs * 4);
+    const vec2 dm_scale = get_dm_scale(ib_a, iqs * 4);
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        int32_t q_sum = 0;
+        q_sum += dotPacked4x8EXT(qs_a.x, cache_b_qs_cols[j][0]);
+        q_sum += dotPacked4x8EXT(qs_a.y, cache_b_qs_cols[j][1]);
+        q_sum += dotPacked4x8EXT(qs_a.z, cache_b_qs_cols[j][2]);
+        q_sum += dotPacked4x8EXT(qs_a.w, cache_b_qs_cols[j][3]);
+        temp[j][row_idx] += FLOAT_TYPE(float(cache_b_ds_cols[j].x) * float(dm_scale.x) * float(q_sum) - float(dm_scale.y) * float(cache_b_ds_cols[j].y / 2));
+    }
+}
 #endif
 
 #if defined(DATA_A_Q6_K)
@@ -446,6 +493,19 @@ FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint iqs) {
 
     return FLOAT_TYPE(float(cache_b_ds.x) * float(d_scale) * float(q_sum));
 }
+#define HAS_MMVQ_COLS
+void mmvq_dot_product_cols(const uint ib_a, const uint iqs, inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint row_idx) {
+    const i32vec4 qs_a = repack4(ib_a, iqs * 4);
+    const float d_scale = get_d_scale(ib_a, iqs * 4);
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        int32_t q_sum = 0;
+        q_sum += dotPacked4x8EXT(qs_a.x, cache_b_qs_cols[j][0]);
+        q_sum += dotPacked4x8EXT(qs_a.y, cache_b_qs_cols[j][1]);
+        q_sum += dotPacked4x8EXT(qs_a.z, cache_b_qs_cols[j][2]);
+        q_sum += dotPacked4x8EXT(qs_a.w, cache_b_qs_cols[j][3]);
+        temp[j][row_idx] += FLOAT_TYPE(float(cache_b_ds_cols[j].x) * float(d_scale) * float(q_sum));
+    }
+}
 #endif
 
 #if defined(DATA_A_IQ4_XS)
@@ -467,6 +527,30 @@ FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint iqs) {
     const float d = float(data_a[ib].d) * float(int(sl | (sh << 4)) - 32);
 
     return FLOAT_TYPE(float(cache_b_ds.x) * d * float(q_sum));
+}
+#define HAS_MMVQ_COLS
+void mmvq_dot_product_cols(const uint ib_a, const uint iqs, inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint row_idx) {
+    const uint ib = ib_a / 8;
+    const uint ib32 = ib_a % 8;
+
+    int32_t q_sum[NUM_COLS];
+    [[unroll]] for (uint c = 0; c < NUM_COLS; ++c) { q_sum[c] = 0; }
+    [[unroll]] for (uint j = 0; j < 4; ++j) {
+        const uint32_t vui = data_a_packed32[ib].qs[4 * ib32 + j];
+        const i32vec2 qs_a = iq4nl_to_i8x8(vui);
+        [[unroll]] for (uint c = 0; c < NUM_COLS; ++c) {
+            q_sum[c] += dotPacked4x8EXT(qs_a.x, cache_b_qs_cols[c][j]);
+            q_sum[c] += dotPacked4x8EXT(qs_a.y, cache_b_qs_cols[c][j + 4]);
+        }
+    }
+
+    const uint sl = (data_a_packed32[ib].scales_l >> (4 * ib32)) & 0xF;
+    const uint sh = (data_a_packed32[ib].scales_h >> (2 * ib32)) & 3;
+    const float d = float(data_a[ib].d) * float(int(sl | (sh << 4)) - 32);
+
+    [[unroll]] for (uint c = 0; c < NUM_COLS; ++c) {
+        temp[c][row_idx] += FLOAT_TYPE(float(cache_b_ds_cols[c].x) * d * float(q_sum[c]));
+    }
 }
 #endif
 
@@ -539,6 +623,30 @@ FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint iqs) {
     q_sum += dotPacked4x8EXT(qs_a1.w, cache_b_qs[7]);
 
     return FLOAT_TYPE(float(cache_b_ds.x) * float(dm.x) * float(q_sum) + float(dm.y) * float(cache_b_ds.y));
+}
+#define HAS_MMVQ_COLS
+void mmvq_dot_product_cols(const uint ib_a, const uint iqs, inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint row_idx) {
+    const uint ib_k = ib_a / 8;
+    const uint iqs_k = (ib_a % 8) * 32 + iqs * 32;
+
+    i32vec4 qs_a0;
+    i32vec4 qs_a1;
+    repack8(ib_k, iqs_k, qs_a0, qs_a1);
+
+    const vec2 dm = get_dm(ib_k, iqs_k);
+
+    [[unroll]] for (uint c = 0; c < NUM_COLS; ++c) {
+        int32_t q_sum = 0;
+        q_sum += dotPacked4x8EXT(qs_a0.x, cache_b_qs_cols[c][0]);
+        q_sum += dotPacked4x8EXT(qs_a0.y, cache_b_qs_cols[c][1]);
+        q_sum += dotPacked4x8EXT(qs_a0.z, cache_b_qs_cols[c][2]);
+        q_sum += dotPacked4x8EXT(qs_a0.w, cache_b_qs_cols[c][3]);
+        q_sum += dotPacked4x8EXT(qs_a1.x, cache_b_qs_cols[c][4]);
+        q_sum += dotPacked4x8EXT(qs_a1.y, cache_b_qs_cols[c][5]);
+        q_sum += dotPacked4x8EXT(qs_a1.z, cache_b_qs_cols[c][6]);
+        q_sum += dotPacked4x8EXT(qs_a1.w, cache_b_qs_cols[c][7]);
+        temp[c][row_idx] += FLOAT_TYPE(float(cache_b_ds_cols[c].x) * float(dm.x) * float(q_sum) + float(dm.y) * float(cache_b_ds_cols[c].y));
+    }
 }
 #endif
 
@@ -613,6 +721,15 @@ int32_t iq_dot8(const uvec2 g, const uint s, const uint k) {
     return dotPacked4x8EXT(int32_t((g.x ^ m.x) + (m.x & 0x01010101u)), cache_b_qs[2 * k]) +
            dotPacked4x8EXT(int32_t((g.y ^ m.y) + (m.y & 0x01010101u)), cache_b_qs[2 * k + 1]);
 }
+void iq_dot8_cols(const uvec2 g, const uint s, const uint k, inout int32_t acc[NUM_COLS]) {
+    const uvec2 m = iq_smask[s];
+    const int32_t a0 = int32_t((g.x ^ m.x) + (m.x & 0x01010101u));
+    const int32_t a1 = int32_t((g.y ^ m.y) + (m.y & 0x01010101u));
+    [[unroll]] for (uint c = 0; c < NUM_COLS; ++c) {
+        acc[c] += dotPacked4x8EXT(a0, cache_b_qs_cols[c][2 * k]) +
+                  dotPacked4x8EXT(a1, cache_b_qs_cols[c][2 * k + 1]);
+    }
+}
 #endif
 
 #if defined(DATA_A_IQ2_XXS)
@@ -628,6 +745,23 @@ FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint iqs) {
     }
     const float db = float(data_a[ib].d) * 0.25 * (0.5 + float(signscale >> 28));
     return FLOAT_TYPE(float(cache_b_ds.x) * db * float(q_sum));
+}
+#define HAS_MMVQ_COLS
+void mmvq_dot_product_cols(const uint ib_a, const uint iqs, inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint row_idx) {
+    const uint ib = ib_a / 8;
+    const uint ib32 = ib_a % 8;
+    const uint qs01 = uint(data_a_packed16[ib].qs[4 * ib32 + 0]) | (uint(data_a_packed16[ib].qs[4 * ib32 + 1]) << 16);
+    const uint signscale = uint(data_a_packed16[ib].qs[4 * ib32 + 2]) | (uint(data_a_packed16[ib].qs[4 * ib32 + 3]) << 16);
+    int32_t q_sum[NUM_COLS];
+    [[unroll]] for (uint c = 0; c < NUM_COLS; ++c) { q_sum[c] = 0; }
+    [[unroll]] for (uint k = 0; k < 4; ++k) {
+        const uvec2 g = iq2xxs_grid[(qs01 >> (8 * k)) & 0xFF];
+        iq_dot8_cols(g, bitfieldExtract(signscale, 7 * int(k), 7), k, q_sum);
+    }
+    const float db = float(data_a[ib].d) * 0.25 * (0.5 + float(signscale >> 28));
+    [[unroll]] for (uint c = 0; c < NUM_COLS; ++c) {
+        temp[c][row_idx] += FLOAT_TYPE(float(cache_b_ds_cols[c].x) * db * float(q_sum[c]));
+    }
 }
 #endif
 
@@ -645,6 +779,30 @@ FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint iqs) {
     const float d = float(data_a[ib].d) * 0.25;
     const float sum = d * ((0.5 + float(sc & 0xF)) * float(q_sum0) + (0.5 + float(sc >> 4)) * float(q_sum1));
     return FLOAT_TYPE(float(cache_b_ds.x) * sum);
+}
+#define HAS_MMVQ_COLS
+void mmvq_dot_product_cols(const uint ib_a, const uint iqs, inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint row_idx) {
+    const uint ib = ib_a / 8;
+    const uint ib32 = ib_a % 8;
+    int32_t q_sum0[NUM_COLS], q_sum1[NUM_COLS];
+    [[unroll]] for (uint c = 0; c < NUM_COLS; ++c) { q_sum0[c] = 0; q_sum1[c] = 0; }
+    [[unroll]] for (uint k = 0; k < 4; ++k) {
+        const uint qs = uint(data_a[ib].qs[4 * ib32 + k]);
+        const uvec2 g = iq2xs_grid[qs & 511];
+        if (k < 2) {
+            iq_dot8_cols(g, qs >> 9, k, q_sum0);
+        } else {
+            iq_dot8_cols(g, qs >> 9, k, q_sum1);
+        }
+    }
+    const uint sc = uint(data_a[ib].scales[ib32]);
+    const float d = float(data_a[ib].d) * 0.25;
+    const float s0 = 0.5 + float(sc & 0xF);
+    const float s1 = 0.5 + float(sc >> 4);
+    [[unroll]] for (uint c = 0; c < NUM_COLS; ++c) {
+        const float sum = d * (s0 * float(q_sum0[c]) + s1 * float(q_sum1[c]));
+        temp[c][row_idx] += FLOAT_TYPE(float(cache_b_ds_cols[c].x) * sum);
+    }
 }
 #endif
 
@@ -666,6 +824,33 @@ FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint iqs) {
     const float sum = d * ((0.5 + float(sc & 0xF)) * float(q_sum0) + (0.5 + float(sc >> 4)) * float(q_sum1));
     return FLOAT_TYPE(float(cache_b_ds.x) * sum);
 }
+#define HAS_MMVQ_COLS
+void mmvq_dot_product_cols(const uint ib_a, const uint iqs, inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint row_idx) {
+    const uint ib = ib_a / 8;
+    const uint ib32 = ib_a % 8;
+    const uint qs = uint(data_a_packed16[ib].qs[2 * ib32]) | (uint(data_a_packed16[ib].qs[2 * ib32 + 1]) << 16);
+    const uint sg = uint(data_a_packed16[ib].qs[QUANT_K / 16 + 2 * ib32]) | (uint(data_a_packed16[ib].qs[QUANT_K / 16 + 2 * ib32 + 1]) << 16);
+    const uint qh = uint(data_a[ib].qh[ib32]);
+    int32_t q_sum0[NUM_COLS], q_sum1[NUM_COLS];
+    [[unroll]] for (uint c = 0; c < NUM_COLS; ++c) { q_sum0[c] = 0; q_sum1[c] = 0; }
+    [[unroll]] for (uint k = 0; k < 4; ++k) {
+        const uint idx = ((qs >> (8 * k)) & 0xFF) | (((qh >> (2 * k)) & 3) << 8);
+        const uvec2 g = iq2s_grid[idx];
+        if (k < 2) {
+            iq_dot8_cols(g, (sg >> (8 * k)) & 0xFF, k, q_sum0);
+        } else {
+            iq_dot8_cols(g, (sg >> (8 * k)) & 0xFF, k, q_sum1);
+        }
+    }
+    const uint sc = uint(data_a[ib].scales[ib32]);
+    const float d = float(data_a[ib].d) * 0.25;
+    const float s0 = 0.5 + float(sc & 0xF);
+    const float s1 = 0.5 + float(sc >> 4);
+    [[unroll]] for (uint c = 0; c < NUM_COLS; ++c) {
+        const float sum = d * (s0 * float(q_sum0[c]) + s1 * float(q_sum1[c]));
+        temp[c][row_idx] += FLOAT_TYPE(float(cache_b_ds_cols[c].x) * sum);
+    }
+}
 #endif
 
 #if defined(DATA_A_IQ3_XXS)
@@ -681,6 +866,23 @@ FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint iqs) {
     }
     const float db = float(data_a[ib].d) * 0.5 * (0.5 + float(signscale >> 28));
     return FLOAT_TYPE(float(cache_b_ds.x) * db * float(q_sum));
+}
+#define HAS_MMVQ_COLS
+void mmvq_dot_product_cols(const uint ib_a, const uint iqs, inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint row_idx) {
+    const uint ib = ib_a / 8;
+    const uint ib32 = ib_a % 8;
+    const uint signscale = uint(data_a_packed16[ib].qs[QUANT_K / 8 + 2 * ib32]) | (uint(data_a_packed16[ib].qs[QUANT_K / 8 + 2 * ib32 + 1]) << 16);
+    int32_t q_sum[NUM_COLS];
+    [[unroll]] for (uint c = 0; c < NUM_COLS; ++c) { q_sum[c] = 0; }
+    [[unroll]] for (uint k = 0; k < 4; ++k) {
+        const uint q2 = uint(data_a_packed16[ib].qs[4 * ib32 + k]);
+        const uvec2 g = uvec2(iq3xxs_grid[q2 & 0xFF], iq3xxs_grid[q2 >> 8]);
+        iq_dot8_cols(g, bitfieldExtract(signscale, 7 * int(k), 7), k, q_sum);
+    }
+    const float db = float(data_a[ib].d) * 0.5 * (0.5 + float(signscale >> 28));
+    [[unroll]] for (uint c = 0; c < NUM_COLS; ++c) {
+        temp[c][row_idx] += FLOAT_TYPE(float(cache_b_ds_cols[c].x) * db * float(q_sum[c]));
+    }
 }
 #endif
 
@@ -700,5 +902,25 @@ FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint iqs) {
     const uint scale = (uint(data_a[ib].scales[ib32 / 2]) >> (4 * (ib32 & 1))) & 0xF;
     const float db = float(data_a[ib].d) * float(1 + 2 * scale);
     return FLOAT_TYPE(float(cache_b_ds.x) * db * float(q_sum));
+}
+#define HAS_MMVQ_COLS
+void mmvq_dot_product_cols(const uint ib_a, const uint iqs, inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint row_idx) {
+    const uint ib = ib_a / 8;
+    const uint ib32 = ib_a % 8;
+    const uint qh = uint(data_a[ib].qh[ib32]);
+    const uint sg = uint(data_a_packed16[ib].signs[2 * ib32]) | (uint(data_a_packed16[ib].signs[2 * ib32 + 1]) << 16);
+    int32_t q_sum[NUM_COLS];
+    [[unroll]] for (uint c = 0; c < NUM_COLS; ++c) { q_sum[c] = 0; }
+    [[unroll]] for (uint k = 0; k < 4; ++k) {
+        const uint q2 = uint(data_a_packed16[ib].qs[4 * ib32 + k]);
+        const uvec2 g = uvec2(iq3s_grid[(q2 & 0xFF) | (((qh >> (2 * k)) & 1) << 8)],
+                              iq3s_grid[(q2 >> 8)   | (((qh >> (2 * k + 1)) & 1) << 8)]);
+        iq_dot8_cols(g, (sg >> (8 * k)) & 0xFF, k, q_sum);
+    }
+    const uint scale = (uint(data_a[ib].scales[ib32 / 2]) >> (4 * (ib32 & 1))) & 0xF;
+    const float db = float(data_a[ib].d) * float(1 + 2 * scale);
+    [[unroll]] for (uint c = 0; c < NUM_COLS; ++c) {
+        temp[c][row_idx] += FLOAT_TYPE(float(cache_b_ds_cols[c].x) * db * float(q_sum[c]));
+    }
 }
 #endif
