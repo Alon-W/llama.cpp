@@ -9231,13 +9231,13 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
         fusion_flags |= MAT_VEC_FUSION_FLAGS_SCALE1;
     }
 
-    // Loop over the batch dimension
-    for (uint32_t expert_i1 = 0; expert_i1 < nei1; ++expert_i1) {
+    // Fold nei1 into gl_WorkGroupID.z when groups_z == 1 to eliminate per-token dispatches and share experts in L2.
+    if (groups_z == 1 && nei1 > 1) {
         const vk_mat_vec_id_push_constants pc = {
             (uint32_t)ne00, (uint32_t)ne10, (uint32_t)ne10, (uint32_t)ne01,
             stride_batch_x, stride_batch_y, (uint32_t)(ne20 * ne21),
             fusion_flags,
-            (uint32_t)nei0, (uint32_t)ne11, expert_i1, nbi1
+            (uint32_t)nei0, (uint32_t)ne11, 0xFFFFFFFFu, nbi1
         };
         ggml_vk_dispatch_pipeline(ctx, subctx, dmmv,
             {
@@ -9248,7 +9248,27 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
                 d_F1,
                 d_ids,
             },
-            pc, { groups_x, (uint32_t)nei0, groups_z });
+            pc, { groups_x, (uint32_t)nei0, (uint32_t)nei1 });
+    } else {
+        // Loop over the batch dimension
+        for (uint32_t expert_i1 = 0; expert_i1 < nei1; ++expert_i1) {
+            const vk_mat_vec_id_push_constants pc = {
+                (uint32_t)ne00, (uint32_t)ne10, (uint32_t)ne10, (uint32_t)ne01,
+                stride_batch_x, stride_batch_y, (uint32_t)(ne20 * ne21),
+                fusion_flags,
+                (uint32_t)nei0, (uint32_t)ne11, expert_i1, nbi1
+            };
+            ggml_vk_dispatch_pipeline(ctx, subctx, dmmv,
+                {
+                    d_X,
+                    d_Y,
+                    d_D,
+                    d_F0,
+                    d_F1,
+                    d_ids,
+                },
+                pc, { groups_x, (uint32_t)nei0, groups_z });
+        }
     }
 
     if (x_non_contig) {

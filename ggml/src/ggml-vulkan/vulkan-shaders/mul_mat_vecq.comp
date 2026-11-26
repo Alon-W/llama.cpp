@@ -160,7 +160,11 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
 }
 
 void main() {
+#ifdef MUL_MAT_ID
+    const uint first_row = NUM_ROWS * (p.expert_i1 == 0xFFFFFFFFu ? gl_WorkGroupID.x : (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z));
+#else
     const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
+#endif
 
 #ifdef IQ_SMASK_INIT
     init_iq_smask(); // barrier comes from init_iq_shmem below
