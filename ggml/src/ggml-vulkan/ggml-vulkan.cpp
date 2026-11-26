@@ -1257,9 +1257,13 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
     const bool is_rdna2 = device->vendor_id == VK_VENDOR_ID_AMD && device->architecture != AMD_GCN &&
                           device->architecture != AMD_RDNA3 && device->architecture != AMD_RDNA4 && !device->uma;
     if (is_rdna2 && n_rows >= 64 && hsk == 128 && hsv == 128) {
-        result.row_split  = 4;
-        result.block_rows = 16;
-        result.block_cols = 64;
+        // RDNA2 dGPU, batches at head size 128 (inkling2 prefill, per-head mask): wave32 32x32 blocks with row split 8.
+        // pp1024@16K 549.3 -> 571.9 (+4.1% end-to-end).
+        result.subgroup_size  = 32;
+        result.workgroup_size = 256;
+        result.row_split      = 8;
+        result.block_rows     = 32;
+        result.block_cols     = 32;
     } else if (is_rdna2 && n_rows >= 64 && hsk == 256 && hsv == 256) {
         // RDNA2 dGPU, batches at head size 256 (Qwen3.5/3.8 prefill): wave32 32x16 blocks with row split 4.
         // 6.54 -> 8.63 TFLOPS (+32%) at kv=16384, 6.68 -> 8.73 TFLOPS (+31%) at kv=4096.
