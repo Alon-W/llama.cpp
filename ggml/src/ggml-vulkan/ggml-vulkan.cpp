@@ -1272,6 +1272,14 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
         result.row_split      = 4;
         result.block_rows     = 32;
         result.block_cols     = 16;
+    } else if (is_rdna2 && n_rows > 1 && n_rows <= 8 && hsk == 256 && hsv == 256) {
+        // RDNA2 dGPU, decode/GQA at head size 256 (Qwen3.5/3.8): row_split=1 avoids 4x redundant K/V dequant
+        // with SHMEM_STAGING=0; keep Br >= n_rows (tight Br=6 for gqa=6, Br=4 for gqa=4) to minimize VGPRs.
+        result.subgroup_size  = 32;
+        result.workgroup_size = 128;
+        result.row_split      = 1;
+        result.block_rows     = n_rows <= 2 ? 2 : (n_rows <= 4 ? 4 : (n_rows <= 6 ? 6 : 8));
+        result.block_cols     = 32;
     }
 
     const uint32_t D_lsb = D ^ (D & (D-1));  // extract lowest set bit
@@ -9769,7 +9777,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         // Match the shader's per-split block count so no split is empty.
         const uint32_t per_blocks = CEIL_DIV(total_blocks, split_k);
         split_k = CEIL_DIV(total_blocks, per_blocks);
-    } else if (gqa_ratio > 1 && workgroups_x <= Br) {
+    } else if (gqa_ratio > 1 && workgroups_x <= std::max(Br, 8u)) {
         split_k = shader_core_count * 2 / (workgroups_x * workgroups_y * workgroups_z);
     } else if (gqa_ratio <= 1) {
         uint32_t total_wgs_no_split = Tr * workgroups_y * workgroups_z;
