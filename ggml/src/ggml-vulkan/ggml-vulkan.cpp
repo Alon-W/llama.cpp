@@ -1272,13 +1272,13 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
         result.row_split      = 4;
         result.block_rows     = 32;
         result.block_cols     = 16;
-    } else if (is_rdna2 && n_rows > 1 && n_rows <= 8 && hsk == 256 && hsv == 256) {
-        // RDNA2 dGPU, decode/GQA at head size 256 (Qwen3.5/3.8): row_split=1 avoids 4x redundant K/V dequant
-        // with SHMEM_STAGING=0; keep Br >= n_rows (tight Br=6 for gqa=6, Br=4 for gqa=4) to minimize VGPRs.
+    } else if (is_rdna2 && n_rows > 1 && n_rows <= 8 && ((hsk == 256 && hsv == 256) || (hsk == 128 && hsv == 128))) {
+        // RDNA2 dGPU, decode/GQA at head size 128/256: row_split=1 avoids 4x redundant K/V dequant
+        // with SHMEM_STAGING=0; keep Br >= n_rows (tight Br=3/4/6/8) to minimize VGPRs.
         result.subgroup_size  = 32;
         result.workgroup_size = 128;
         result.row_split      = 1;
-        result.block_rows     = n_rows <= 2 ? 2 : (n_rows <= 4 ? 4 : (n_rows <= 6 ? 6 : 8));
+        result.block_rows     = n_rows <= 2 ? 2 : (n_rows == 3 ? 3 : (n_rows <= 4 ? 4 : (n_rows <= 6 ? 6 : 8)));
         result.block_cols     = 32;
     }
 
