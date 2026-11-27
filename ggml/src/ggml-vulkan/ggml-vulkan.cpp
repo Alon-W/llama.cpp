@@ -15495,8 +15495,11 @@ bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgr
     auto const &mm_add_ok = [&](const ggml_tensor *mul, const ggml_tensor *add) {
         const ggml_tensor *bias = add->src[0] == mul ? add->src[1] : add->src[0];
 
-        // mat-vec only
-        if (ggml_nrows(mul) != 1) {
+        // mat-vec only (single row, or multi-col n<=max_cols with ne2==ne3==1)
+        const bool is_mmv = ggml_nrows(mul) == 1 ||
+            (mul->ne[1] <= (int64_t)ggml_vk_mul_mat_vec_max_cols(ctx->device) &&
+             mul->ne[2] == 1 && mul->ne[3] == 1);
+        if (!is_mmv) {
             return false;
         }
         // shaders assume the types match
