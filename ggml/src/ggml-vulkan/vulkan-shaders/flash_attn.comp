@@ -32,6 +32,9 @@ const uint32_t rows_per_thread = Br / row_split;
 const uint32_t cols_per_iter = WorkGroupSize / D_split / row_split;
 const uint32_t cols_per_thread = Bc / cols_per_iter;
 const uint32_t num_subgroups = SubGroupSize == 0 ? 0 : WorkGroupSize / SubGroupSize;
+const bool v_contig_q4_0_32 = (SHMEM_STAGING == 0) && USE_DECODE_V && (FaTypeV == GGML_TYPE_Q4_0) && (HSV_per_thread == 32);
+const bool v_contig_q4_0_16 = (SHMEM_STAGING == 0) && USE_DECODE_V && (FaTypeV == GGML_TYPE_Q4_0) && (HSV_per_thread == 16);
+const bool v_contig_q4_0 = v_contig_q4_0_32 || v_contig_q4_0_16;
 
 
 layout (binding = 0) readonly buffer Q {float data_q[];};
@@ -538,20 +541,53 @@ void main() {
                 Lf[r] += Pf[r];
             }
 
-            [[unroll]] for (uint32_t d = 0; d < HSV_per_thread / 4; ++d) {
-                FLOAT_TYPEV4 Vf;
-                if (SHMEM_STAGING != 0) {
-                    Vf = kvsh[(c * cols_per_iter + col_tid) * kvsh_stride + (d * D_split + d_tid)];
-                } else if (USE_DECODE_V) {
-                    uint coord = vcol * v_stride * BLOCK_SIZE_V + 4 * (d * D_split + d_tid);
-                    uint ib = coord / BLOCK_SIZE_V;
-                    uint iqs = (coord % BLOCK_SIZE_V);
-                    Vf = dequantize4(ib, iqs, v_offset, BINDING_IDX_V);
-                } else {
-                    Vf = FLOAT_TYPEV4(data_vv4[v_offset / 4 + vcol * v_stride / 4 + d * D_split + d_tid]);
+            if (v_contig_q4_0_32) {
+                // Contiguous 32-elem Q4_0 block per thread (HSV=256, D_split=8):
+                // load d once, qs[0..7] once (2.67x fewer VMEM loads), fold d & -8*d into Pf[r].
+                const uint32_t ib = vcol * v_stride + d_tid;
+                const FLOAT_TYPE vd = FLOAT_TYPE(v_packed_q4_0.data[v_offset + ib].d);
+                [[unroll]] for (uint32_t k = 0; k < 4; ++k) {
+                    const uint u0 = uint(v_packed_q4_0.data[v_offset + ib].qs[2 * k    ]);
+                    const uint u1 = uint(v_packed_q4_0.data[v_offset + ib].qs[2 * k + 1]);
+                    const FLOAT_TYPEV4 vlo = FLOAT_TYPEV4(u0 & 0xFu, (u0 >> 8) & 0xFu, u1 & 0xFu, (u1 >> 8) & 0xFu);
+                    const FLOAT_TYPEV4 vhi = FLOAT_TYPEV4((u0 >> 4) & 0xFu, (u0 >> 12) & 0xFu, (u1 >> 4) & 0xFu, (u1 >> 12) & 0xFu);
+                    [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
+                        const FLOAT_TYPE pd = Pf[r] * vd;
+                        const FLOAT_TYPE pm = FLOAT_TYPE(-8.0f) * pd;
+                        Of[r][k    ] += fma(vlo, FLOAT_TYPEV4(pd), FLOAT_TYPEV4(pm));
+                        Of[r][k + 4] += fma(vhi, FLOAT_TYPEV4(pd), FLOAT_TYPEV4(pm));
+                    }
                 }
-                [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
-                    Of[r][d] += FLOAT_TYPEV4(Pf[r] * Vf);
+            } else if (v_contig_q4_0_16) {
+                const uint32_t ib = vcol * v_stride + (d_tid >> 1);
+                const uint shift = (d_tid & 1u) << 2u;
+                const FLOAT_TYPE vd = FLOAT_TYPE(v_packed_q4_0.data[v_offset + ib].d);
+                [[unroll]] for (uint32_t k = 0; k < 4; ++k) {
+                    const uint u0 = uint(v_packed_q4_0.data[v_offset + ib].qs[2 * k    ]) >> shift;
+                    const uint u1 = uint(v_packed_q4_0.data[v_offset + ib].qs[2 * k + 1]) >> shift;
+                    const FLOAT_TYPEV4 vq = FLOAT_TYPEV4(u0 & 0xFu, (u0 >> 8) & 0xFu, u1 & 0xFu, (u1 >> 8) & 0xFu);
+                    [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
+                        const FLOAT_TYPE pd = Pf[r] * vd;
+                        const FLOAT_TYPE pm = FLOAT_TYPE(-8.0f) * pd;
+                        Of[r][k] += fma(vq, FLOAT_TYPEV4(pd), FLOAT_TYPEV4(pm));
+                    }
+                }
+            } else {
+                [[unroll]] for (uint32_t d = 0; d < HSV_per_thread / 4; ++d) {
+                    FLOAT_TYPEV4 Vf;
+                    if (SHMEM_STAGING != 0) {
+                        Vf = kvsh[(c * cols_per_iter + col_tid) * kvsh_stride + (d * D_split + d_tid)];
+                    } else if (USE_DECODE_V) {
+                        uint coord = vcol * v_stride * BLOCK_SIZE_V + 4 * (d * D_split + d_tid);
+                        uint ib = coord / BLOCK_SIZE_V;
+                        uint iqs = (coord % BLOCK_SIZE_V);
+                        Vf = dequantize4(ib, iqs, v_offset, BINDING_IDX_V);
+                    } else {
+                        Vf = FLOAT_TYPEV4(data_vv4[v_offset / 4 + vcol * v_stride / 4 + d * D_split + d_tid]);
+                    }
+                    [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
+                        Of[r][d] += FLOAT_TYPEV4(Pf[r] * Vf);
+                    }
                 }
             }
         }
@@ -686,7 +722,8 @@ void main() {
                 const uint row = tile_row(r);
                 if (row < N) {
                     [[unroll]] for (uint32_t d = 0; d < HSV_per_thread / 4; ++d) {
-                        gqaStore(row, d * D_split + d_tid, Of[r][d], o_offset, iq2, N);
+                        const uint32_t d_idx = v_contig_q4_0 ? (d_tid * (HSV_per_thread / 4) + d) : (d * D_split + d_tid);
+                        gqaStore(row, d_idx, Of[r][d], o_offset, iq2, N);
                     }
                 }
             }
@@ -708,7 +745,8 @@ void main() {
                     uint32_t o_offset = HSV * p.ne1 * (split_k_index + p.k_num * (global_row + p.ne2 * iq3)) / 4;
 
                     [[unroll]] for (uint32_t d = 0; d < HSV_per_thread / 4; ++d) {
-                        data_ov4[o_offset + iq2 * HSV/4 + d * D_split + d_tid] = D_TYPEV4(Of[r][d]);
+                        const uint32_t d_idx = v_contig_q4_0 ? (d_tid * (HSV_per_thread / 4) + d) : (d * D_split + d_tid);
+                        data_ov4[o_offset + iq2 * HSV/4 + d_idx] = D_TYPEV4(Of[r][d]);
                     }
                 }
 
@@ -764,7 +802,8 @@ void main() {
             const uint row = tile_row(r);
             if (row < N) {
                 [[unroll]] for (uint32_t d = 0; d < HSV_per_thread / 4; ++d) {
-                    gqaStore(row, d * D_split + d_tid, Of[r][d], o_offset, iq2, N);
+                    const uint32_t d_idx = v_contig_q4_0 ? (d_tid * (HSV_per_thread / 4) + d) : (d * D_split + d_tid);
+                    gqaStore(row, d_idx, Of[r][d], o_offset, iq2, N);
                 }
             }
         }
@@ -773,7 +812,8 @@ void main() {
             const uint row = tile_row(r);
             if (i * Br + row < N) {
                 [[unroll]] for (uint32_t d = 0; d < HSV_per_thread / 4; ++d) {
-                    data_ov4[o_offset + (iq2 * HSV + (i * Br + row) * p.ne1 * HSV) / 4 + d * D_split + d_tid] = D_TYPEV4(Of[r][d]);
+                    const uint32_t d_idx = v_contig_q4_0 ? (d_tid * (HSV_per_thread / 4) + d) : (d * D_split + d_tid);
+                    data_ov4[o_offset + (iq2 * HSV + (i * Br + row) * p.ne1 * HSV) / 4 + d_idx] = D_TYPEV4(Of[r][d]);
                 }
             }
         }
