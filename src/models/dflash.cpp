@@ -503,7 +503,39 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
 
 ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
     const auto [output, output_s] = get_lm_head(*this, model);
-    cur = build_lora_mm(output, cur, output_s);
+    // LLAMA_DFLASH_HEAD_TOPK="pattern=K,..." (pattern matched against the draft's general.name, empty = any):
+    // score only the first K vocab rows of the shared target head (Qwen BPE ids ~ frequency order), as
+    // LLAMA_MTP_HEAD_TOPK does for MTP. Pruned ids get -1e4 so they are never drafted; the target still
+    // verifies against the full vocab, so output is unchanged. Not for DFlash2 (selector) or d2t exports.
+    const int64_t topk = [&]() -> int64_t {
+        const char * e = getenv("LLAMA_DFLASH_HEAD_TOPK");
+        if (!e || !*e || model.dflash_selector_hidden || model.d2t || !loras->empty()) { return 0; }
+        const std::string s(e);
+        for (size_t pos = 0; pos <= s.size();) {
+            const size_t next = std::min(s.find(',', pos), s.size());
+            const std::string tok = s.substr(pos, next - pos);
+            const size_t eq = tok.find('=');
+            if (eq != std::string::npos && model.name.find(tok.substr(0, eq)) != std::string::npos) {
+                return atoll(tok.c_str() + eq + 1);
+            }
+            pos = next + 1;
+        }
+        return 0;
+    }();
+    if (topk > 0 && topk < output->ne[1]) {
+        const int64_t n_vocab_h = output->ne[1];
+        ggml_tensor * w_k = ggml_view_2d(ctx0, output, output->ne[0], topk, output->nb[1], 0);
+        cur = ggml_mul_mat(ctx0, w_k, build_hadamard_input(output, cur));
+        if (output_s) {
+            cur = ggml_mul(ctx0, cur, ggml_view_1d(ctx0, output_s, topk, 0));
+        }
+        // shift up, zero-pad the tail, shift back: kept logits unchanged, pruned = -1e4
+        cur = ggml_scale_bias(ctx0, cur, 1.0f, 1e4f);
+        cur = ggml_pad(ctx0, cur, n_vocab_h - topk, 0, 0, 0);
+        cur = ggml_scale_bias(ctx0, cur, 1.0f, -1e4f);
+    } else {
+        cur = build_lora_mm(output, cur, output_s);
+    }
 
     // DFlash2 feeds these logits to the selector, so they need the target's output
     // transforms; DFlash1 and DSpark read them through the sampler instead
