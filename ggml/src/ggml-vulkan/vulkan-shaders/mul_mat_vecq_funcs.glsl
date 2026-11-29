@@ -160,14 +160,19 @@ FLOAT_TYPE mul_q8_1(const int32_t q_sum, const float da, const vec2 dsb, const i
 #if defined(DATA_A_Q2_0)
 FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint iqs) {
     int32_t q_sum = 0;
-    const i32vec4 qs_a = repack4(ib_a, iqs);
+    const i32vec4 qs_a = repack4(ib_a, 0);
+    const i32vec4 qs_b = repack4(ib_a, 1);
     q_sum += dotPacked4x8EXT(qs_a.x, cache_b_qs[0]);
     q_sum += dotPacked4x8EXT(qs_a.y, cache_b_qs[1]);
     q_sum += dotPacked4x8EXT(qs_a.z, cache_b_qs[2]);
     q_sum += dotPacked4x8EXT(qs_a.w, cache_b_qs[3]);
+    q_sum += dotPacked4x8EXT(qs_b.x, cache_b_qs[4]);
+    q_sum += dotPacked4x8EXT(qs_b.y, cache_b_qs[5]);
+    q_sum += dotPacked4x8EXT(qs_b.z, cache_b_qs[6]);
+    q_sum += dotPacked4x8EXT(qs_b.w, cache_b_qs[7]);
 
-    // 16 quants per call => divide sums by 32/16 = 2
-    return mul_q8_1(q_sum, get_dm(ib_a), cache_b_ds, 2);
+    // 32 quants per call (a whole q8_1 block)
+    return mul_q8_1(q_sum, get_dm(ib_a), cache_b_ds, 1);
 }
 #elif defined(DATA_A_QUANT_LEGACY) || defined(DATA_A_MXFP4)
 FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint iqs) {
