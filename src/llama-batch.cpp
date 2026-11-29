@@ -446,7 +446,12 @@ bool llama_batch_allocr::init(
             if (p0 >= 0) {
                 bool ok = true;
 
-                if (seq_pos_min(s) != p0 + 1) {
+                // DFlash embd_row injection skips pinned M-RoPE image spans, so allow forward position jumps
+                if (!embd_row_vec.empty()) {
+                    if (seq_pos_min(s) <= p0) {
+                        ok = false;
+                    }
+                } else if (seq_pos_min(s) != p0 + 1) {
                     ok = false;
                 }
 
