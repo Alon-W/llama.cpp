@@ -13,6 +13,9 @@
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
 #if defined(DATA_A_Q2_0)
+#define MMVQ_UNROLL 1
+#endif
+#if defined(DATA_A_Q2_0)
 // one full q8_1 block (32 quants = half a q2_0 block) per thread: half the B loads and scale math per A byte
 #define K_PER_ITER 32
 #elif defined(DATA_A_QUANT_K)
@@ -136,16 +139,20 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
 
     const uint b_qs_idx = tid % (32 / K_PER_ITER);
     uint col = tid * K_PER_ITER;
-    while (num_iters >= 4) {
+#ifndef MMVQ_UNROLL
+#define MMVQ_UNROLL 1
+#endif
+    while (num_iters >= MMVQ_UNROLL) {
         // Manually partially unroll the loop
-        [[unroll]] for (uint k = 0; k < 4; ++k) {
+        [[unroll]] for (uint k = 0; k < MMVQ_UNROLL; ++k) {
             iter(temp, first_row, num_rows, col, b_qs_idx);
             col += col_stride;
         }
 
-        num_iters -= 4;
+        num_iters -= MMVQ_UNROLL;
     }
 
+#if MMVQ_UNROLL > 2
     if (num_iters >= 2) {
         // Manually partially unroll the loop
         iter(temp, first_row, num_rows, col, b_qs_idx);
@@ -154,10 +161,13 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
         col += col_stride;
         num_iters -= 2;
     }
+#endif
 
+#if MMVQ_UNROLL > 1
     if (num_iters > 0) {
         iter(temp, first_row, num_rows, col, b_qs_idx);
     }
+#endif
 
     reduce_result(temp, d_offset, first_row, num_rows, tid);
 }
