@@ -5600,6 +5600,78 @@ struct test_gated_delta_net : public test_case {
     }
 };
 
+// GGML_OP_GATED_DELTA_NET with replay of pending tokens (ggml_gated_delta_net_ext), optionally reading the
+// state and the pending inputs straight from whole caches by row ids (ggml_gated_delta_net_ext_ids)
+struct test_gated_delta_net_replay : public test_case {
+    const int64_t head_count;
+    const int64_t head_size;
+    const int64_t n_seq_tokens;
+    const int64_t n_seqs;
+    const int64_t n_pend;
+    const bool    keep;
+    const bool    use_ids;
+    const int64_t n_cells;
+
+    std::string vars() override {
+        return VARS_TO_STR8(head_count, head_size, n_seq_tokens, n_seqs, n_pend, keep, use_ids, n_cells);
+    }
+
+    test_gated_delta_net_replay(int64_t head_count = 4, int64_t head_size = 32, int64_t n_seq_tokens = 4, int64_t n_seqs = 1,
+            int64_t n_pend = 4, bool keep = true, bool use_ids = false, int64_t n_cells = 1)
+        : head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs),
+          n_pend(n_pend), keep(keep), use_ids(use_ids), n_cells(use_ids ? n_cells : n_seqs) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const ggml_type type = GGML_TYPE_F32;
+        const int64_t H = head_count, S = head_size;
+        ggml_tensor * q    = ggml_l2_norm(ctx, ggml_new_tensor_4d(ctx, type, S, H, n_seq_tokens, n_seqs), 1e-6f);
+        ggml_tensor * k    = ggml_l2_norm(ctx, ggml_new_tensor_4d(ctx, type, S, H, n_seq_tokens, n_seqs), 1e-6f);
+        ggml_tensor * v    = ggml_new_tensor_4d(ctx, type, S, H, n_seq_tokens, n_seqs);
+        ggml_tensor * g    = ggml_new_tensor_4d(ctx, type, 1, H, n_seq_tokens, n_seqs);
+        ggml_tensor * beta = ggml_new_tensor_4d(ctx, type, 1, H, n_seq_tokens, n_seqs);
+        ggml_set_name(v, "v"); ggml_set_name(g, "g"); ggml_set_name(beta, "beta");
+        ggml_tensor * state = ggml_new_tensor_4d(ctx, type, S, S, H, n_cells);
+        ggml_tensor * pk    = ggml_new_tensor_4d(ctx, type, S, H, n_pend, n_cells);
+        ggml_tensor * pv    = ggml_new_tensor_4d(ctx, type, S, H, n_pend, n_cells);
+        ggml_tensor * pgb   = ggml_new_tensor_4d(ctx, type, 1, H, 2*n_pend, n_cells);
+        ggml_set_name(pk, "pk"); ggml_set_name(pgb, "pgb");
+        ggml_tensor * n_rep = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_seqs);
+        ggml_set_name(n_rep, "n_rep");
+        if (use_ids) {
+            ggml_tensor * ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_seqs);
+            ggml_set_name(ids, "ids");
+            return ggml_gated_delta_net_ext_ids(ctx, q, k, v, g, beta, state, pk, pv, pgb, n_rep, keep, ids);
+        }
+        return ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, state, pk, pv, pgb, n_rep, keep);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 rng(1234);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (ggml_is_view_op(t->op)) { continue; }
+            if (strcmp(t->name, "n_rep") == 0) {
+                std::vector<int32_t> d(n_seqs);
+                for (int64_t i = 0; i < n_seqs; i++) { d[i] = (int32_t) ((i + n_pend) % (n_pend + 1)); }
+                ggml_backend_tensor_set(t, d.data(), 0, d.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "ids") == 0) {
+                // distinct cells in a shuffled order, so a wrong row is visible
+                std::vector<int32_t> cells(n_cells);
+                for (int64_t i = 0; i < n_cells; i++) { cells[i] = (int32_t) i; }
+                std::shuffle(cells.begin(), cells.end(), rng);
+                ggml_backend_tensor_set(t, cells.data(), 0, n_seqs*sizeof(int32_t));
+            } else if (strcmp(t->name, "g") == 0) {
+                init_tensor_uniform(t, -2.0f, -1e-4f);
+            } else if (strcmp(t->name, "pgb") == 0) {
+                init_tensor_uniform(t, -0.5f, 0.0f); // log-gates, then betas: both mild
+            } else if (strcmp(t->name, "beta") == 0) {
+                init_tensor_uniform(t, 0.0f, 1.0f);
+            } else if (t->type == GGML_TYPE_F32) {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_GATED_DELTA_NET + GGML_OP_CPY (recurrent cache fusion)
 struct test_gated_delta_net_cache_fusion : public test_case {
     const ggml_type type;
@@ -14030,6 +14102,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_moe_reduce(2048, 15, 40, false, true));
     test_cases.emplace_back(new test_moe_reduce(2048, 16, 32, false, true));
 
+    for (bool ids : {false, true}) {
+        for (bool keep : {false, true}) {
+            test_cases.emplace_back(new test_gated_delta_net_replay(4, 32, 4, 1, 4, keep, ids, 5));
+            test_cases.emplace_back(new test_gated_delta_net_replay(8, 128, 4, 1, 4, keep, ids, 3));
+            test_cases.emplace_back(new test_gated_delta_net_replay(4, 64, 1, 3, 4, keep, ids, 7));
+            test_cases.emplace_back(new test_gated_delta_net_replay(6, 128, 3, 2, 3, keep, ids, 4));
+        }
+    }
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 1, 1));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 16, 1, 1));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 16, 1, 1, 1, true, true));

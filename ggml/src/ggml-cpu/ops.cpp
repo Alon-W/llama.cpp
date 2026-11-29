@@ -11231,16 +11231,18 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
 
         // copy input state into the working buffer and operate in-place
         // state layout [S_v, S_v, H, n_seqs]: seq iv3 starts at iv3 * state_seq_stride.
-        const float * s_in = state_in_base + iv3 * state_seq_stride + iv1 * S_v * S_v;
+        // with ids (src 10) the state and the pending inputs are whole caches, seq iv3 reads row is3
+        const int64_t is3 = dst->src[10] ? ((const int32_t *) dst->src[10]->data)[iv3] : iv3;
+        const float * s_in = state_in_base + is3 * state_seq_stride + iv1 * S_v * S_v;
         memcpy(s_out, s_in, S_v * S_v * sizeof(float));
 
         if (src_pk) {
             const int64_t n_r = ((const int32_t *) src_n_rep->data)[iv3];
             GGML_ASSERT(n_r >= 0 && n_r <= n_pend);
 
-            const char * pk  = (const char *) src_pk->data  + iv3*src_pk->nb[3]  + ik1*src_pk->nb[1];
-            const char * pv  = (const char *) src_pv->data  + iv3*src_pv->nb[3]  + iv1*src_pv->nb[1];
-            const char * pgb = (const char *) src_pgb->data + iv3*src_pgb->nb[3] + iv1*src_pgb->nb[1];
+            const char * pk  = (const char *) src_pk->data  + is3*src_pk->nb[3]  + ik1*src_pk->nb[1];
+            const char * pv  = (const char *) src_pv->data  + is3*src_pv->nb[3]  + iv1*src_pv->nb[1];
+            const char * pgb = (const char *) src_pgb->data + is3*src_pgb->nb[3] + iv1*src_pgb->nb[1];
 
             for (int64_t t = 0; t < n_r; t++) {
                 const float * k_d    = (const float *) (pk  + t*src_pk->nb[2]);

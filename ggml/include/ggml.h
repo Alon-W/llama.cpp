@@ -48,7 +48,7 @@
 
 #define GGML_MAX_DIMS           4
 #define GGML_MAX_PARAMS         2048
-#define GGML_MAX_SRC            10
+#define GGML_MAX_SRC            12  // 11 needed (gated_delta_net ids); 12 keeps ggml_tensor a multiple of GGML_MEM_ALIGN
 #define GGML_MAX_N_THREADS      512
 #define GGML_MAX_OP_PARAMS      64
 
@@ -2454,6 +2454,23 @@ extern "C" {
             struct ggml_tensor  * pend_gb,
             struct ggml_tensor  * n_rep,
             bool                  keep);
+
+    // as ggml_gated_delta_net_ext, but state [S_v, S_v, H, n_cells] and the replay caches pend_k/pend_v/pend_gb
+    // [.., .., .., n_cells] are whole caches and seq s reads their row ids[s] (I32 [n_seqs]); saves the gathers
+    GGML_API struct ggml_tensor * ggml_gated_delta_net_ext_ids(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * g,
+            struct ggml_tensor  * beta,
+            struct ggml_tensor  * state,
+            struct ggml_tensor  * pend_k,
+            struct ggml_tensor  * pend_v,
+            struct ggml_tensor  * pend_gb,
+            struct ggml_tensor  * n_rep,
+            bool                  keep,
+            struct ggml_tensor  * ids);
 
     // the output packs the attention scores followed by K state snapshots, most-recent first (slot 0 = final state,
     // slot s = state s tokens back). when n_tokens < K only slots 0..n_tokens-1 are written. when n_tokens > K only

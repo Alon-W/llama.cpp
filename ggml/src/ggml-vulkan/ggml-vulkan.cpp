@@ -6460,6 +6460,12 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
         }
     }
 
+    // AMD: a few f32 rows over a long K (Qwen3.5 GDN alpha/beta, 48 x 5120) leave most CUs idle with one
+    // subgroup per row; use the 4-subgroup workgroup (Bonsai 27B MTP round -0.6%)
+    if (ctx->device->vendor_id == VK_VENDOR_ID_AMD && a_type == GGML_TYPE_F32 && m <= 64 && k >= 2048) {
+        dmmv_wg = DMMV_WG_SIZE_LARGE;
+    }
+
     if (b_type == GGML_TYPE_Q8_1) {
         if (ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {
             dmmv_wg = DMMV_WG_SIZE_SUBGROUP;

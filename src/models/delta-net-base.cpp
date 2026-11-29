@@ -162,7 +162,8 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
         ggml_tensor *        g,
         ggml_tensor *        b,
         ggml_tensor *        s,
-        int                  il) {
+        int                  il,
+        ggml_tensor *        s_ids) {
     const auto * mctx_cur = inp->mctx;
 
     const auto kv_head = mctx_cur->get_head();
@@ -191,6 +192,13 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
     ggml_tensor * cgb = ggml_reshape_4d(ctx0, spgb, g0,  H_v, 2*n_pend, spgb->ne[1]);
 
     const auto gather = [&](ggml_tensor * rows, ggml_tensor * c) {
+        if (s_ids) {
+            // the gdn op reads row s_ids[i] of the whole cache; build_rs still zeroes a cleared cell and copies extra states
+            return build_rs(inp, rows, rows->ne[0], n_seqs, [&](ggml_context * ctx, ggml_tensor * states, ggml_tensor * ids) {
+                GGML_UNUSED(ids);
+                return ggml_reshape_4d(ctx, states, c->ne[0], c->ne[1], c->ne[2], states->ne[1]);
+            });
+        }
         return ggml_reshape_4d(ctx0, build_rs(inp, rows, rows->ne[0], n_seqs), c->ne[0], c->ne[1], c->ne[2], n_seqs);
     };
 
@@ -220,7 +228,9 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
     };
 
     // the gdn op replays the kept pending tokens, then runs the new tokens
-    ggml_tensor * result = ggml_gated_delta_net_ext(ctx0, q, k, v, g, b, s, pk, pv, pgb, inp->rep_n, keep);
+    ggml_tensor * result = s_ids ?
+        ggml_gated_delta_net_ext_ids(ctx0, q, k, v, g, b, s, pk, pv, pgb, inp->rep_n, keep, s_ids) :
+        ggml_gated_delta_net_ext(ctx0, q, k, v, g, b, s, pk, pv, pgb, inp->rep_n, keep);
 
     ggml_tensor * output = ggml_view_4d(ctx0, result, S_v, H_v, n_seq_tokens, n_seqs,
             ggml_row_size(result->type, S_v),
@@ -248,10 +258,12 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
         ggml_tensor *        g,
         ggml_tensor *        b,
         ggml_tensor *        s,
-        int                  il) {
+        int                  il,
+        ggml_tensor *        s_ids) {
     if (cparams.rs_replay) {
-        return build_recurrent_attn_replay(inp, ssm_states_all, q, k, v, g, b, s, il);
+        return build_recurrent_attn_replay(inp, ssm_states_all, q, k, v, g, b, s, il, s_ids);
     }
+    GGML_ASSERT(s_ids == nullptr);
 
     // a rollback replays the kept tokens, the gdn op does not write state snapshots
     GGML_ASSERT(cparams.n_rs_seq == 0);
