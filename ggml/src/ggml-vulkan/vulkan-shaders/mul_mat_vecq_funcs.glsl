@@ -174,6 +174,25 @@ FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint iqs) {
     // 32 quants per call (a whole q8_1 block)
     return mul_q8_1(q_sum, get_dm(ib_a), cache_b_ds, 1);
 }
+#define HAS_MMVQ_COLS
+// unpack the 32 A quants once and reuse them for every B column (the generic path re-unpacks per column)
+void mmvq_dot_product_cols(const uint ib_a, const uint iqs, inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint row_idx) {
+    const i32vec4 qs_a = repack4(ib_a, 0);
+    const i32vec4 qs_b = repack4(ib_a, 1);
+    const float da = float(get_dm(ib_a));
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        int32_t q_sum = 0;
+        q_sum += dotPacked4x8EXT(qs_a.x, cache_b_qs_cols[j][0]);
+        q_sum += dotPacked4x8EXT(qs_a.y, cache_b_qs_cols[j][1]);
+        q_sum += dotPacked4x8EXT(qs_a.z, cache_b_qs_cols[j][2]);
+        q_sum += dotPacked4x8EXT(qs_a.w, cache_b_qs_cols[j][3]);
+        q_sum += dotPacked4x8EXT(qs_b.x, cache_b_qs_cols[j][4]);
+        q_sum += dotPacked4x8EXT(qs_b.y, cache_b_qs_cols[j][5]);
+        q_sum += dotPacked4x8EXT(qs_b.z, cache_b_qs_cols[j][6]);
+        q_sum += dotPacked4x8EXT(qs_b.w, cache_b_qs_cols[j][7]);
+        temp[j][row_idx] += mul_q8_1(q_sum, da, cache_b_ds_cols[j], 1);
+    }
+}
 #elif defined(DATA_A_QUANT_LEGACY) || defined(DATA_A_MXFP4)
 FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint iqs) {
     int32_t q_sum = 0;
