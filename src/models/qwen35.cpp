@@ -424,7 +424,9 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
     static const bool gdn_ids_env = getenv("LLAMA_GDN_IDS") && atoi(getenv("LLAMA_GDN_IDS")) != 0;
     ggml_tensor * state_ids = nullptr;
     ggml_tensor * state;
-    if (gdn_ids_env && cparams.rs_replay) {
+    // only when every cell of the ubatch is one of its sequences: with extra cells (n_rs > n_seqs) build_rs copies the
+    // extra states before the gdn op runs, so a direct read could see a cell another sequence just overwrote
+    if (gdn_ids_env && cparams.rs_replay && inp->mctx->get_n_rs() == (uint32_t) n_seqs) {
         state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs, [&](ggml_context * ctx, ggml_tensor * states, ggml_tensor * ids) {
             state_ids = ids;
             return ggml_reshape_4d(ctx, states, head_v_dim, head_v_dim, num_v_heads, states->ne[1]);

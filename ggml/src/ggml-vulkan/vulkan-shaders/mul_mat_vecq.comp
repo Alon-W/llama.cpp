@@ -140,7 +140,7 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
     const uint b_qs_idx = tid % (32 / K_PER_ITER);
     uint col = tid * K_PER_ITER;
 #ifndef MMVQ_UNROLL
-#define MMVQ_UNROLL 1
+#define MMVQ_UNROLL 4
 #endif
     while (num_iters >= MMVQ_UNROLL) {
         // Manually partially unroll the loop
