@@ -2,9 +2,10 @@
 
 #extension GL_EXT_control_flow_attributes : require
 
-// Fused row-norm clip, one workgroup per row:
-//   dst = x * clamp(fill / (scale*sqrt(sum(x^2)) + bias), lo, hi)
-// replaces SQR, SUM_ROWS, SQRT, SCALE, FILL, DIV, CLAMP, MUL (see inkling2 clip()).
+// Fused row-norm clip with optional pre-multiply scale, one workgroup per row:
+//   v = has_scale ? x * s : x
+//   dst = v * clamp(fill / (scale*sqrt(sum(v^2)) + bias), lo, hi)
+// replaces [MUL,] SQR, SUM_ROWS, SQRT, SCALE, FILL, DIV, CLAMP, MUL (see inkling2 clip()).
 
 layout(constant_id = 0) const uint BLOCK_SIZE = 128;
 
@@ -14,9 +15,12 @@ layout(push_constant) uniform parameter
 {
     uint ne00;
     uint nb01; uint nb02; uint nb03;   // x strides in elements
+    uint nbs1; uint nbs2; uint nbs3;   // s strides in elements (0 for broadcast dims)
     uint nbd1; uint nbd2; uint nbd3;   // dst strides in elements
     uint x_offset;
+    uint s_offset;
     uint d_offset;
+    uint has_scale;
     float scale;
     float bias;
     float fill;
@@ -25,18 +29,20 @@ layout(push_constant) uniform parameter
 };
 
 layout(binding = 0, std430) readonly buffer X { float data_x[]; };
-layout(binding = 1, std430) writeonly buffer D { float data_d[]; };
+layout(binding = 1, std430) readonly buffer S { float data_s[]; };
+layout(binding = 2, std430) writeonly buffer D { float data_d[]; };
 
 shared float sums[BLOCK_SIZE];
 
 void main() {
     const uint tid = gl_LocalInvocationID.x;
     const uint xb = x_offset + gl_WorkGroupID.x * nb01 + gl_WorkGroupID.y * nb02 + gl_WorkGroupID.z * nb03;
+    const uint sb = s_offset + gl_WorkGroupID.x * nbs1 + gl_WorkGroupID.y * nbs2 + gl_WorkGroupID.z * nbs3;
     const uint db = d_offset + gl_WorkGroupID.x * nbd1 + gl_WorkGroupID.y * nbd2 + gl_WorkGroupID.z * nbd3;
 
     float s = 0.0f;
     for (uint i = tid; i < ne00; i += BLOCK_SIZE) {
-        const float v = data_x[xb + i];
+        const float v = has_scale != 0 ? data_x[xb + i] * data_s[sb + i] : data_x[xb + i];
         s += v * v;
     }
     sums[tid] = s;
@@ -52,6 +58,7 @@ void main() {
     const float f = clamp(fill / norm, lo, hi);
 
     for (uint i = tid; i < ne00; i += BLOCK_SIZE) {
-        data_d[db + i] = data_x[xb + i] * f;
+        const float v = has_scale != 0 ? data_x[xb + i] * data_s[sb + i] : data_x[xb + i];
+        data_d[db + i] = v * f;
     }
 }

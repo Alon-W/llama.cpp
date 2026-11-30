@@ -594,6 +594,7 @@ static constexpr std::initializer_list<ggml_op> rope_view_set_rows_pattern { GGM
 
 // x * clamp(fill / (scale*sqrt(sum_rows(x^2)) + bias), lo, hi): row-norm clip (inkling2 clip())
 static constexpr std::initializer_list<ggml_op> l2_clip_pattern { GGML_OP_SQR, GGML_OP_SUM_ROWS, GGML_OP_SQRT, GGML_OP_SCALE, GGML_OP_FILL, GGML_OP_DIV, GGML_OP_CLAMP, GGML_OP_MUL };
+static constexpr std::initializer_list<ggml_op> mul_l2_clip_pattern { GGML_OP_MUL, GGML_OP_SQR, GGML_OP_SUM_ROWS, GGML_OP_SQRT, GGML_OP_SCALE, GGML_OP_FILL, GGML_OP_DIV, GGML_OP_CLAMP, GGML_OP_MUL };
 
 // x - r * (r . x): abliteration adapter projection (llama-graph build_lora_ablate)
 static constexpr std::initializer_list<ggml_op> ablate_pattern { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_SUB };
@@ -612,6 +613,19 @@ static constexpr std::initializer_list<std::array<int, 3>> l2_clip_edges {
     { 5, 1, 3 }, // div->src[1]      == scale
     { 6, 0, 5 }, // clamp->src[0]    == div
     { 7, 1, 6 }, // mul->src[1]      == clamp
+};
+
+static constexpr std::initializer_list<std::array<int, 3>> mul_l2_clip_edges {
+    { 1, 0, 0 }, // sqr->src[0]      == mul0
+    { 2, 0, 1 }, // sum_rows->src[0] == sqr
+    { 3, 0, 2 }, // sqrt->src[0]     == sum_rows
+    { 4, 0, 3 }, // scale->src[0]    == sqrt
+    { 5, 0, 4 }, // fill->src[0]     == scale (shape only)
+    { 6, 0, 5 }, // div->src[0]      == fill
+    { 6, 1, 4 }, // div->src[1]      == scale
+    { 7, 0, 6 }, // clamp->src[0]    == div
+    { 8, 0, 0 }, // mul_out->src[0]  == mul0
+    { 8, 1, 7 }, // mul_out->src[1]  == clamp
 };
 
 // inkling2 loop control tail: cur - tanh(forget)*cur + tanh(gain)*message

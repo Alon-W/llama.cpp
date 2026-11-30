@@ -4212,7 +4212,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_depth_mix_scored_f32,   "depth_mix_scored_f32",   depth_mix_scored_f32_len, depth_mix_scored_f32_data, "main", 4, sizeof(vk_op_depth_mix_scored_push_constants), {1, 1, 1}, { 256 }, 1);
     ggml_vk_create_pipeline(device, device->pipeline_loop_gate_f32,          "loop_gate_f32",          loop_gate_f32_len, loop_gate_f32_data, "main", 4, sizeof(vk_op_loop_gate_push_constants), {1, 1, 1}, { lg_wg }, 1);
     ggml_vk_create_pipeline(device, device->pipeline_loop_apply_f32,         "loop_apply_f32",         loop_apply_f32_len, loop_apply_f32_data, "main", 6, sizeof(vk_op_loop_apply_push_constants), {1, 1, 1}, { 256 }, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_l2_clip_f32,            "l2_clip_f32",            l2_clip_f32_len, l2_clip_f32_data, "main", 2, sizeof(vk_op_l2_clip_push_constants), {1, 1, 1}, { 128 }, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_l2_clip_f32,            "l2_clip_f32",            l2_clip_f32_len, l2_clip_f32_data, "main", 3, sizeof(vk_op_l2_clip_push_constants), {1, 1, 1}, { 128 }, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_post_nocomb_f32,"dsv4_hc_post_nocomb_f32",dsv4_hc_post_f32_len, dsv4_hc_post_f32_data, "main", 5, sizeof(vk_op_dsv4_hc_post_push_constants), {256, 1, 1}, { 256, 0 }, 1);
 
     const uint32_t top_k_mask_wg = std::min({256u, device->properties.limits.maxComputeWorkGroupInvocations, device->properties.limits.maxComputeWorkGroupSize[0]});
@@ -8307,25 +8307,30 @@ void ggml_vk_inkling_ew(ggml_backend_vk_context * ctx, vk_context& subctx, int m
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a_buf, b_buf, c_buf, e_buf, d_buf }, pc, { gx * 256, (wgs + gx - 1) / gx, 1 });
 }
 
-void ggml_vk_l2_clip(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * x, const ggml_tensor * scale, const ggml_tensor * fill, const ggml_tensor * clamp, ggml_tensor * dst) {
+void ggml_vk_l2_clip(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * x, const ggml_tensor * s_mul, const ggml_tensor * scale, const ggml_tensor * fill, const ggml_tensor * clamp, ggml_tensor * dst) {
     vk_pipeline pipeline = ctx->device->pipeline_l2_clip_f32;
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
 
     const vk_subbuffer x_buf = ggml_vk_tensor_subbuffer(ctx, x,   true);
+    const vk_subbuffer s_buf = s_mul ? ggml_vk_tensor_subbuffer(ctx, s_mul, true) : x_buf;
     const vk_subbuffer d_buf = ggml_vk_tensor_subbuffer(ctx, dst, true);
 
     vk_op_l2_clip_push_constants pc = {
         (uint32_t) x->ne[0],
         ggml_vk_nb_elem(x, 1), ggml_vk_nb_elem(x, 2), ggml_vk_nb_elem(x, 3),
+        s_mul && s_mul->ne[1] > 1 ? ggml_vk_nb_elem(s_mul, 1) : 0u,
+        s_mul && s_mul->ne[2] > 1 ? ggml_vk_nb_elem(s_mul, 2) : 0u,
+        s_mul && s_mul->ne[3] > 1 ? ggml_vk_nb_elem(s_mul, 3) : 0u,
         ggml_vk_nb_elem(dst, 1), ggml_vk_nb_elem(dst, 2), ggml_vk_nb_elem(dst, 3),
-        0, 0,
+        0, 0, 0,
+        s_mul ? 1u : 0u,
         ggml_get_op_params_f32(scale, 0), ggml_get_op_params_f32(scale, 1),
         ggml_get_op_params_f32(fill, 0),
         ggml_get_op_params_f32(clamp, 0), ggml_get_op_params_f32(clamp, 1),
     };
-    init_pushconst_tensor_offsets(ctx, pc, x, nullptr, nullptr, nullptr, dst);
+    init_pushconst_tensor_offsets(ctx, pc, x, s_mul, nullptr, nullptr, dst);
 
-    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { x_buf, d_buf }, pc, { (uint32_t) x->ne[1], (uint32_t) x->ne[2], (uint32_t) x->ne[3] });
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { x_buf, s_buf, d_buf }, pc, { (uint32_t) x->ne[1], (uint32_t) x->ne[2], (uint32_t) x->ne[3] });
 }
 
 void ggml_vk_conv_step(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * concat, const ggml_tensor * store,
@@ -14061,7 +14066,9 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         break;
     case GGML_OP_MUL:
-        if (ctx->num_additional_fused_ops) {
+        if (ctx->fused_l2_clip) {
+            ggml_vk_l2_clip(ctx, compute_ctx, src0, src1, cgraph->nodes[node_idx + 4], cgraph->nodes[node_idx + 5], cgraph->nodes[node_idx + 7], cgraph->nodes[node_idx + 8]);
+        } else if (ctx->num_additional_fused_ops) {
             ggml_vk_snake_dispatch_fused(ctx, compute_ctx, cgraph, node_idx);
         } else {
             ggml_vk_mul(ctx, compute_ctx, src0, src1, node);
@@ -14117,7 +14124,7 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
         break;
     case GGML_OP_SQR:
         if (ctx->fused_l2_clip) {
-            ggml_vk_l2_clip(ctx, compute_ctx, src0, cgraph->nodes[node_idx + 3], cgraph->nodes[node_idx + 4], cgraph->nodes[node_idx + 6], cgraph->nodes[node_idx + 7]);
+            ggml_vk_l2_clip(ctx, compute_ctx, src0, nullptr, cgraph->nodes[node_idx + 3], cgraph->nodes[node_idx + 4], cgraph->nodes[node_idx + 6], cgraph->nodes[node_idx + 7]);
         } else {
             ggml_vk_sqr(ctx, compute_ctx, src0, node);
         }
@@ -15480,6 +15487,21 @@ static bool ggml_vk_can_fuse_l2_clip(const struct ggml_cgraph * cgraph, int node
            x->ne[1] <= 65535 && x->ne[2] <= 65535 && x->ne[3] <= 65535;
 }
 
+static bool ggml_vk_can_fuse_mul_l2_clip(const struct ggml_cgraph * cgraph, int node_idx) {
+    const ggml_tensor * mul0 = cgraph->nodes[node_idx];
+    const ggml_tensor * mul  = cgraph->nodes[node_idx + 8];
+    const ggml_tensor * x    = mul0->src[0];
+    const ggml_tensor * s    = mul0->src[1];
+    return x->type == GGML_TYPE_F32 && s->type == GGML_TYPE_F32 && mul->type == GGML_TYPE_F32 &&
+           x->nb[0] == sizeof(float) && s->nb[0] == sizeof(float) && mul->nb[0] == sizeof(float) &&
+           ggml_are_same_shape(x, mul) &&
+           s->ne[0] == x->ne[0] &&
+           (s->ne[1] == 1 || s->ne[1] == x->ne[1]) &&
+           (s->ne[2] == 1 || s->ne[2] == x->ne[2]) &&
+           (s->ne[3] == 1 || s->ne[3] == x->ne[3]) &&
+           x->ne[1] <= 65535 && x->ne[2] <= 65535 && x->ne[3] <= 65535;
+}
+
 static bool ggml_vk_can_fuse_hc_post_gate(const struct ggml_cgraph * cgraph, int node_idx) {
     const ggml_tensor * scale_in  = cgraph->nodes[node_idx];
     const ggml_tensor * sigmoid   = cgraph->nodes[node_idx + 1];
@@ -16464,6 +16486,15 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 fusion_string = "SITU";
                 // gate/up are strided views; an aliasing dst with another layout is not safe, so keep the overlap check strict
                 std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
+            } else if (ggml_can_fuse_subgraph(cgraph, i, mul_l2_clip_pattern, { i + 8 }) &&
+                       ggml_check_edges(cgraph, i, mul_l2_clip_edges) &&
+                       ggml_vk_can_fuse_mul_l2_clip(cgraph, i)) {
+                ctx->num_additional_fused_ops = mul_l2_clip_pattern.size() - 1;
+                ctx->fused_l2_clip = true;
+                fusion_string = "MUL_L2_CLIP";
+                std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
+                op_srcs_fused_elementwise[0] = true;
+                op_srcs_fused_elementwise[8] = true;
             } else if (ggml_can_fuse_subgraph(cgraph, i, l2_clip_pattern, { i + 7 }) &&
                        ggml_check_edges(cgraph, i, l2_clip_edges) &&
                        ggml_vk_can_fuse_l2_clip(cgraph, i)) {
@@ -16960,6 +16991,9 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
         if (keep_pattern(rope_view_set_rows_pattern)) {
             continue;
         }
+        if (keep_pattern(mul_l2_clip_pattern)) {
+            continue;
+        }
         if (keep_pattern(l2_clip_pattern)) {
             continue;
         }
@@ -17055,6 +17089,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 match_pattern(rms_norm_view_set_rows_pattern, j) ||
                 match_pattern(rope_view_set_rows_pattern, j) ||
                 match_pattern(hc_post_gate_pattern, j) ||
+                match_pattern(mul_l2_clip_pattern, j) ||
                 match_pattern(l2_clip_pattern, j) ||
                 match_pattern(ablate_pattern, j) ||
                 in_conv_step[j] ||
