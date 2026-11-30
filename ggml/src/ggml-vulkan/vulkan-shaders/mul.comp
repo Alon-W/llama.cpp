@@ -13,6 +13,37 @@ void main() {
     // num_threads * num_iter must equal 512, to match the wg_denoms and get_idx calculation
     const uint num_iter = 2;
 
+    const uint ne01_s = p.ne00 * p.ne01;
+    const uint ne02_s = ne01_s * p.ne02;
+    const bool contig0 = (p.nb00 == 1 && p.nb01 == p.ne00 && p.nb02 == ne01_s && p.nb03 == ne02_s);
+    const bool contig2 = (p.nb20 == 1 && p.nb21 == p.ne20 && p.nb22 == p.ne20 * p.ne21 && p.nb23 == p.ne20 * p.ne21 * p.ne22);
+    const uint aoff = get_aoffset();
+    const uint boff = get_boffset();
+    const uint doff = get_doffset();
+
+    if (norepeat && contig0 && contig2 &&
+        p.nb10 == 1 && p.nb11 == p.ne10 && p.nb12 == p.ne10 * p.ne11 && p.nb13 == p.ne10 * p.ne11 * p.ne12) {
+        [[unroll]] for (uint i = 0; i < num_iter; ++i) {
+            if (idx < p.ne) {
+                data_d[doff + idx] = FLOAT_TO_D(A_TO_FLOAT(data_a[aoff + idx]) * B_TO_FLOAT(data_b[boff + idx]));
+            }
+            idx += num_threads;
+        }
+        return;
+    }
+
+    if (!norepeat && contig0 && contig2 &&
+        p.ne10 == 1 && p.ne11 == p.ne01 && p.ne12 == p.ne02 && p.ne13 == p.ne03 &&
+        p.nb11 == 1 && p.nb12 == p.ne11 && p.nb13 == p.ne11 * p.ne12) {
+        [[unroll]] for (uint i = 0; i < num_iter; ++i) {
+            if (idx < p.ne) {
+                data_d[doff + idx] = FLOAT_TO_D(A_TO_FLOAT(data_a[aoff + idx]) * B_TO_FLOAT(data_b[boff + idx / p.ne00]));
+            }
+            idx += num_threads;
+        }
+        return;
+    }
+
     [[unroll]] for (uint i = 0; i < num_iter; ++i) {
         if (idx >= p.ne) {
             continue;
@@ -20,7 +51,7 @@ void main() {
         uint i00, i01, i02, i03;
         get_indices(idx, i00, i01, i02, i03);
 
-        data_d[get_doffset() + dst_idx(i00, i01, i02, i03)] = FLOAT_TO_D(A_TO_FLOAT(data_a[get_aoffset() + src0_idx(i00, i01, i02, i03)]) * B_TO_FLOAT(data_b[get_boffset() + src1_idx(i00, i01, i02, i03)]));
+        data_d[doff + dst_idx(i00, i01, i02, i03)] = FLOAT_TO_D(A_TO_FLOAT(data_a[aoff + src0_idx(i00, i01, i02, i03)]) * B_TO_FLOAT(data_b[boff + src1_idx(i00, i01, i02, i03)]));
 
         idx += num_threads;
     }
