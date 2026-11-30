@@ -218,16 +218,24 @@ void main() {
             const uint buf_ib = loadc_b + l;
 
 #ifdef MUL_MAT_ID
-            const u16vec2 row_idx = row_ids[buf_ib];
-            const uint ib = pos_b_ib + row_idx.y * p.batch_stride_b / BK + (row_idx.x % p.ne11) * p.stride_b / BK;
+            const bool b_in_tile = buf_ib < _ne1;
+            if (b_in_tile) {
+                const u16vec2 row_idx = row_ids[buf_ib];
+                const uint ib = pos_b_ib + row_idx.y * p.batch_stride_b / BK + (row_idx.x % p.ne11) * p.stride_b / BK;
+                const uint iqs = loadr_b;
+
+                [[unroll]] for (uint k_step = 0; k_step < BK_STEP; k_step++) {
+                    block_b_to_shmem(k_step * BN + buf_ib, ib + k_step, iqs, block + k_step * BK < end_k);
+                }
+            }
 #else
             const uint ib = pos_b_ib + buf_ib * p.stride_b / BK;
-#endif
             const uint iqs = loadr_b;
 
             [[unroll]] for (uint k_step = 0; k_step < BK_STEP; k_step++) {
                 block_b_to_shmem(k_step * BN + buf_ib, ib + k_step, iqs, block + k_step * BK < end_k);
             }
+#endif
         }
 
         barrier();
@@ -235,6 +243,9 @@ void main() {
         pos_a_ib += BK_STEP;
         pos_b_ib += BK_STEP;
 
+#ifdef MUL_MAT_ID
+        if (warp_c * WN < _ne1)
+#endif
         for (uint k_step = 0; k_step < BK_STEP; k_step++) {
             // Load from shared into cache
             [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++) {
@@ -247,6 +258,11 @@ void main() {
             }
 
             [[unroll]] for (uint wsic = 0; wsic < WNITER; wsic++) {
+#ifdef MUL_MAT_ID
+                if (warp_c * WN + wsic * WSUBN >= _ne1) {
+                    break;
+                }
+#endif
                 [[unroll]] for (uint cc = 0; cc < TN; cc++) {
                     const uint ib = k_step * BN + warp_c * WN + wsic * WSUBN + tiwc * TN + cc;
                     block_b_to_registers(ib);
