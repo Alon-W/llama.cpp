@@ -286,7 +286,7 @@ struct vk_op_depth_mix_scored_push_constants {
 };
 
 struct vk_op_loop_gate_push_constants {
-    uint32_t n; uint32_t r;
+    uint32_t n; uint32_t r; uint32_t n_tok;
     uint32_t nbc1; uint32_t nbm1;
     uint32_t nbw1;
     uint32_t nbd1;
@@ -295,7 +295,7 @@ struct vk_op_loop_gate_push_constants {
 };
 
 struct vk_op_loop_apply_push_constants {
-    uint32_t n; uint32_t r;
+    uint32_t n; uint32_t r; uint32_t n_tok;
     uint32_t nbc1; uint32_t nbm1; uint32_t nbg1;
     uint32_t nbwg1; uint32_t nbwf1;
     uint32_t nbd1;

@@ -2,19 +2,20 @@
 
 #extension GL_EXT_control_flow_attributes : require
 
-// Apply a loop controller's gate (inkling2 control()), BLOCK_SIZE/LANES output elements of one token per workgroup:
+// Apply a loop controller's gate (inkling2 control()), BLOCK_SIZE/LANES output elements over up to TMAX tokens per workgroup:
 //   dst[e, t] = cur[e, t] - tanh(w_forget[:, e] . gate[:, t])*cur[e, t] + tanh(w_gain[:, e] . gate[:, t])*msg[e, t]
-// replaces MUL_MAT(gain), MUL_MAT(forget) and the LOOP_CTRL tail (TANH, TANH, MUL, SUB, MUL, ADD).
+// Reads w_gain and w_forget once across TMAX tokens.
 
 layout(constant_id = 0) const uint BLOCK_SIZE = 256;
 #define LANES 16
 #define RMAX 256
+#define TMAX 4
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
 layout(push_constant) uniform parameter
 {
-    uint n; uint r;
+    uint n; uint r; uint n_tok;
     uint nbc1; uint nbm1; uint nbg1;   // cur, msg, gate row strides in elements
     uint nbwg1; uint nbwf1;            // w_gain, w_forget row strides
     uint nbd1;
@@ -28,41 +29,61 @@ layout(binding = 3, std430) readonly buffer WG { float data_wg[]; };
 layout(binding = 4, std430) readonly buffer WF { float data_wf[]; };
 layout(binding = 5, std430) writeonly buffer D { float data_d[]; };
 
-shared float gate[RMAX];
-shared float pg[BLOCK_SIZE];
-shared float pf[BLOCK_SIZE];
+shared float gate[TMAX * RMAX];
+shared float pg[TMAX * BLOCK_SIZE];
+shared float pf[TMAX * BLOCK_SIZE];
 
 void main() {
     const uint tid  = gl_LocalInvocationID.x;
-    const uint t    = gl_WorkGroupID.y;
+    const uint t0   = gl_WorkGroupID.y * TMAX;
+    const uint T    = min(uint(TMAX), n_tok - t0);
     const uint lane = tid % LANES;
-    const uint e    = gl_WorkGroupID.x * (BLOCK_SIZE/LANES) + tid/LANES;
+    const uint e    = gl_WorkGroupID.x * (BLOCK_SIZE / LANES) + tid / LANES;
 
-    for (uint j = tid; j < r; j += BLOCK_SIZE) {
-        gate[j] = data_g[g_offset + t*nbg1 + j];
+    for (uint k = 0; k < T; ++k) {
+        const uint gb = g_offset + (t0 + k) * nbg1;
+        for (uint j = tid; j < r; j += BLOCK_SIZE) {
+            gate[k * RMAX + j] = data_g[gb + j];
+        }
     }
     barrier();
 
-    float dg = 0.0f, df = 0.0f;
+    float dg[TMAX], df[TMAX];
+    [[unroll]] for (uint k = 0; k < TMAX; ++k) {
+        dg[k] = 0.0f;
+        df[k] = 0.0f;
+    }
     if (e < n) {
-        const uint wgb = wg_offset + e*nbwg1;
-        const uint wfb = wf_offset + e*nbwf1;
+        const uint wgb = wg_offset + e * nbwg1;
+        const uint wfb = wf_offset + e * nbwf1;
         for (uint j = lane; j < r; j += LANES) {
-            dg += data_wg[wgb + j]*gate[j];
-            df += data_wf[wfb + j]*gate[j];
+            const float wg_v = data_wg[wgb + j];
+            const float wf_v = data_wf[wfb + j];
+            for (uint k = 0; k < T; ++k) {
+                const float gv = gate[k * RMAX + j];
+                dg[k] += wg_v * gv;
+                df[k] += wf_v * gv;
+            }
         }
     }
-    pg[tid] = dg;
-    pf[tid] = df;
+    for (uint k = 0; k < T; ++k) {
+        pg[k * BLOCK_SIZE + tid] = dg[k];
+        pf[k * BLOCK_SIZE + tid] = df[k];
+    }
     barrier();
+
     if (lane == 0 && e < n) {
-        float g = 0.0f, f = 0.0f;
-        [[unroll]] for (uint k = 0; k < LANES; ++k) {
-            g += pg[tid + k];
-            f += pf[tid + k];
+        for (uint k = 0; k < T; ++k) {
+            float g = 0.0f, f = 0.0f;
+            const uint base = k * BLOCK_SIZE + tid;
+            [[unroll]] for (uint l = 0; l < LANES; ++l) {
+                g += pg[base + l];
+                f += pf[base + l];
+            }
+            const uint t = t0 + k;
+            const float c = data_c[c_offset + t * nbc1 + e];
+            const float m = data_m[m_offset + t * nbm1 + e];
+            data_d[d_offset + t * nbd1 + e] = c - tanh(f) * c + tanh(g) * m;
         }
-        const float c = data_c[c_offset + t*nbc1 + e];
-        const float m = data_m[m_offset + t*nbm1 + e];
-        data_d[d_offset + t*nbd1 + e] = c - tanh(f)*c + tanh(g)*m;
     }
 }

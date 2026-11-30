@@ -8545,7 +8545,7 @@ static void ggml_vk_loop_gate(ggml_backend_vk_context * ctx, vk_context& subctx,
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
 
     vk_op_loop_gate_push_constants pc = {
-        (uint32_t)c->ne[0], (uint32_t)w->ne[1],
+        (uint32_t)c->ne[0], (uint32_t)w->ne[1], (uint32_t)c->ne[1],
         ggml_vk_nb_elem(c, 1), ggml_vk_nb_elem(m, 1),
         ggml_vk_nb_elem(w, 1),
         ggml_vk_nb_elem(dst, 1),
@@ -8555,7 +8555,7 @@ static void ggml_vk_loop_gate(ggml_backend_vk_context * ctx, vk_context& subctx,
 
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
         { ggml_vk_tensor_subbuffer(ctx, c, true), ggml_vk_tensor_subbuffer(ctx, m, true), ggml_vk_tensor_subbuffer(ctx, w, true), ggml_vk_tensor_subbuffer(ctx, dst, true) },
-        pc, { (uint32_t)w->ne[1], (uint32_t)c->ne[1], 1 }); // ROWS = 1 in loop_gate.comp
+        pc, { (uint32_t)w->ne[1], (uint32_t)CEIL_DIV(c->ne[1], 4), 1 }); // TMAX = 4 in loop_gate.comp
 }
 
 static void ggml_vk_loop_apply(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
@@ -8569,7 +8569,7 @@ static void ggml_vk_loop_apply(ggml_backend_vk_context * ctx, vk_context& subctx
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
 
     vk_op_loop_apply_push_constants pc = {
-        (uint32_t)c->ne[0], (uint32_t)g->ne[0],
+        (uint32_t)c->ne[0], (uint32_t)g->ne[0], (uint32_t)c->ne[1],
         ggml_vk_nb_elem(c, 1), ggml_vk_nb_elem(m, 1), ggml_vk_nb_elem(g, 1),
         ggml_vk_nb_elem(wg, 1), ggml_vk_nb_elem(wf, 1),
         ggml_vk_nb_elem(dst, 1),
@@ -8580,7 +8580,7 @@ static void ggml_vk_loop_apply(ggml_backend_vk_context * ctx, vk_context& subctx
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
         { ggml_vk_tensor_subbuffer(ctx, c, true), ggml_vk_tensor_subbuffer(ctx, m, true), ggml_vk_tensor_subbuffer(ctx, g, true),
           ggml_vk_tensor_subbuffer(ctx, wg, true), ggml_vk_tensor_subbuffer(ctx, wf, true), ggml_vk_tensor_subbuffer(ctx, dst, true) },
-        pc, { (uint32_t)CEIL_DIV(c->ne[0], 256/16), (uint32_t)c->ne[1], 1 }); // 256/16 = BLOCK_SIZE/LANES in loop_apply.comp
+        pc, { (uint32_t)CEIL_DIV(c->ne[0], 256/16), (uint32_t)CEIL_DIV(c->ne[1], 4), 1 }); // TMAX = 4 in loop_apply.comp
 }
 
 void ggml_vk_top_k_mask(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
