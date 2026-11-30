@@ -4243,7 +4243,7 @@ struct test_l2_clip : public test_case {
 
 // short-conv decode step as built by inkling2 convolve(): concat(past, x) -> state store -> ssm_conv -> add -> scale
 struct test_conv_step : public test_case {
-    const int64_t ch, n_conv, n_seqs;
+    const int64_t ch, n_conv, n_seqs, n_tok;
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -4253,10 +4253,11 @@ struct test_conv_step : public test_case {
     bool run_whole_graph() override { return true; }
 
     std::string vars() override {
-        return VARS_TO_STR3(ch, n_conv, n_seqs);
+        return VARS_TO_STR4(ch, n_conv, n_seqs, n_tok);
     }
 
-    test_conv_step(int64_t ch = 1024, int64_t n_conv = 4, int64_t n_seqs = 1) : ch(ch), n_conv(n_conv), n_seqs(n_seqs) {}
+    test_conv_step(int64_t ch = 1024, int64_t n_conv = 4, int64_t n_seqs = 1, int64_t n_tok = 1)
+        : ch(ch), n_conv(n_conv), n_seqs(n_seqs), n_tok(n_tok) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t n_cols = n_conv - 1;
@@ -4266,23 +4267,24 @@ struct test_conv_step : public test_case {
         ggml_set_name(history, "history");
         ggml_tensor * state = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, row, n_seqs + 1);
         ggml_set_name(state, "state");
-        ggml_tensor * cur = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ch, n_seqs);
+        ggml_tensor * cur = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ch, n_tok * n_seqs);
         ggml_set_name(cur, "cur");
         ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_conv, ch);
         ggml_set_name(w, "w");
 
         const size_t offs = n_cols*ch*sizeof(float);
         ggml_tensor * past = ggml_view_3d(ctx, history, n_cols, ch, n_seqs, n_cols*sizeof(float), history->nb[1], offs);
-        ggml_tensor * x = ggml_transpose(ctx, ggml_reshape_3d(ctx, cur, ch, 1, n_seqs));
+        ggml_tensor * x = ggml_transpose(ctx, ggml_reshape_3d(ctx, cur, ch, n_tok, n_seqs));
         x = ggml_concat(ctx, past, x, 0);
-        ggml_tensor * tail = ggml_view_3d(ctx, x, n_cols, ch, n_seqs, x->nb[1], x->nb[2], sizeof(float));
+        ggml_tensor * tail = ggml_view_3d(ctx, x, n_cols, ch, n_seqs, x->nb[1], x->nb[2], (size_t)n_tok*sizeof(float));
         ggml_tensor * cell = ggml_view_2d(ctx, state, n_cols*ch, n_seqs, state->nb[1], state->nb[1] + offs);
         ggml_tensor * stored = ggml_cpy(ctx, tail, cell);
         ggml_tensor * out = ggml_ssm_conv(ctx, x, w);
-        out = ggml_reshape_2d(ctx, out, ch, n_seqs);
+        out = ggml_reshape_2d(ctx, out, ch, n_tok * n_seqs);
         out = ggml_scale(ctx, ggml_add(ctx, cur, out), 0.37f);
         // compare the state store too; stored first, so that the graph order matches the model (store, conv, add, scale)
-        ggml_tensor * res = ggml_concat(ctx, stored, out, 0);
+        ggml_tensor * out_seq = ggml_reshape_2d(ctx, out, ch * n_tok, n_seqs);
+        ggml_tensor * res = ggml_concat(ctx, stored, out_seq, 0);
         ggml_set_name(res, "out");
         return res;
     }
@@ -12181,6 +12183,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
     test_cases.emplace_back(new test_conv_step(512, 2, 2));
+    test_cases.emplace_back(new test_conv_step(1024, 4, 1, 3));
+    test_cases.emplace_back(new test_conv_step(1024, 4, 2, 3));
+    test_cases.emplace_back(new test_conv_step(512, 4, 1, 7));
     for (ggml_type mt : {GGML_TYPE_F16, GGML_TYPE_F32}) {
         test_cases.emplace_back(new test_rel_pos_mask(mt));
         test_cases.emplace_back(new test_rel_pos_mask(mt, 4100, 1025, 24, 7, 1, true));

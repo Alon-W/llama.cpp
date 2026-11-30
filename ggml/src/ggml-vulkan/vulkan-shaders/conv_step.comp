@@ -1,20 +1,20 @@
 #version 450
 
-// Fused short-conv decode step (one new token per sequence), one thread per (channel, seq):
-//   window = [past[0..n_conv-2], x_new]
-//   state  = window[1..n_conv-1]                      (CPY of the concat tail)
-//   dst    = (residual + sum_j window[j] * w[j]) * scale (SSM_CONV, ADD, SCALE)
-// replaces CONCAT, CPY, SSM_CONV, ADD, SCALE (inkling2 convolve()).
+// Fused short-conv step (1..8 new tokens per sequence, optional speculative rollback slots), one thread per (channel, seq):
+//   window = [past[0..n_conv-2], x_new[0..n_tok-1]]
+//   state[slot = kw-1-w] = window[n_tok-(kw-1)+w .. +n_conv-2]  (CPY or ARANGE+SCALE+CAST+SET_ROWS)
+//   dst[t] = (residual[t] + sum_j window[t+j] * w[j]) * scale   (SSM_CONV, ADD, SCALE)
+// replaces CONCAT, state store, SSM_CONV, ADD, SCALE (inkling2 convolve()).
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(push_constant) uniform parameter
 {
-    uint ch; uint n_seqs; uint n_conv;
+    uint ch; uint n_seqs; uint n_conv; uint n_tok; uint kw;
     uint p_off; uint p_nb0; uint p_nb1; uint p_nb2;
-    uint x_off; uint x_nb1; uint x_nb2;
+    uint x_off; uint x_nb0; uint x_nb1; uint x_nb2;
     uint w_off;
-    uint s_off; uint s_nb1;
+    uint s_off; uint s_nb_slot; uint s_nb_ch; uint s_nb_seq;
     uint r_off; uint r_nb1;
     uint d_off; uint d_nb1;
     float scale;
@@ -36,22 +36,34 @@ void main() {
     const uint s = idx / ch;
 
     const uint pb = p_off + c * p_nb1 + s * p_nb2;
+    const uint xb = x_off + c * x_nb1 + s * x_nb2;
     const uint wb = w_off + c * n_conv;
-    const uint sb = s_off + s * s_nb1 + c * (n_conv - 1);
 
-    const float xn  = data_x[x_off + c * x_nb1 + s * x_nb2];
-    const float res = data_r[r_off + c + s * r_nb1];
-
-    float acc = 0.0f;
-    // window[0] only feeds the conv; window[j] (j >= 1) also goes to state[j - 1]
-    acc += data_p[pb] * data_w[wb];
-    for (uint j = 1; j + 1 < n_conv; ++j) {
-        const float v = data_p[pb + j * p_nb0];
-        acc += v * data_w[wb + j];
-        data_s[sb + j - 1] = v;
+    float buf[24];
+    for (uint j = 0; j + 1 < n_conv; ++j) {
+        buf[j] = data_p[pb + j * p_nb0];
     }
-    acc += xn * data_w[wb + n_conv - 1];
-    data_s[sb + n_conv - 2] = xn;
+    for (uint t = 0; t < n_tok; ++t) {
+        buf[n_conv - 1 + t] = data_x[xb + t * x_nb0];
+    }
 
-    data_d[d_off + c + s * d_nb1] = (res + acc) * scale;
+    for (uint t = 0; t < n_tok; ++t) {
+        float acc = 0.0f;
+        for (uint j = 0; j < n_conv; ++j) {
+            acc += buf[t + j] * data_w[wb + j];
+        }
+        const uint row = s * n_tok + t;
+        const float res = data_r[r_off + c + row * r_nb1];
+        data_d[d_off + c + row * d_nb1] = (res + acc) * scale;
+    }
+
+    const uint sb_base = s_off + s * s_nb_seq + c * s_nb_ch;
+    for (uint w = 0; w < kw; ++w) {
+        const uint slot  = kw - 1 - w;
+        const uint start = n_tok - (kw - 1) + w;
+        const uint sb    = sb_base + slot * s_nb_slot;
+        for (uint j = 0; j + 1 < n_conv; ++j) {
+            data_s[sb + j] = buf[start + j];
+        }
+    }
 }

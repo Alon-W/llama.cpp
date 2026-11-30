@@ -8328,7 +8328,7 @@ void ggml_vk_l2_clip(ggml_backend_vk_context * ctx, vk_context& subctx, const gg
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { x_buf, d_buf }, pc, { (uint32_t) x->ne[1], (uint32_t) x->ne[2], (uint32_t) x->ne[3] });
 }
 
-void ggml_vk_conv_step(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * concat, const ggml_tensor * cpy,
+void ggml_vk_conv_step(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * concat, const ggml_tensor * store,
                        const ggml_tensor * ssm, const ggml_tensor * add, ggml_tensor * dst) {
     vk_pipeline pipeline = ctx->device->pipeline_conv_step_f32;
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
@@ -8336,7 +8336,7 @@ void ggml_vk_conv_step(ggml_backend_vk_context * ctx, vk_context& subctx, const 
     const ggml_tensor * past  = concat->src[0];
     const ggml_tensor * xnew  = concat->src[1];
     const ggml_tensor * w     = ssm->src[1];
-    const ggml_tensor * state = cpy; // ggml_cpy returns the destination view
+    const ggml_tensor * state = store; // ggml_cpy and ggml_set_rows both return the destination view
     const ggml_tensor * res   = add->src[0];
 
     const vk_subbuffer p_buf = ggml_vk_tensor_subbuffer(ctx, past,  true);
@@ -8348,14 +8348,21 @@ void ggml_vk_conv_step(ggml_backend_vk_context * ctx, vk_context& subctx, const 
 
     const uint32_t ch     = (uint32_t) w->ne[1];
     const uint32_t n_seqs = (uint32_t) concat->ne[2];
+    const uint32_t n_conv = (uint32_t) w->ne[0];
+    const uint32_t n_tok  = (uint32_t) xnew->ne[0];
+    const bool is_set_rows = store->op == GGML_OP_SET_ROWS;
+    const uint32_t kw        = is_set_rows ? (uint32_t) store->src[0]->ne[1] : 1u;
+    const uint32_t s_nb_slot = is_set_rows ? ggml_vk_nb_elem(state, 1) : 0u;
+    const uint32_t s_nb_ch   = is_set_rows ? ggml_vk_nb_elem(state, 2) : (n_conv - 1u);
+    const uint32_t s_nb_seq  = is_set_rows ? ggml_vk_nb_elem(state, 3) : ggml_vk_nb_elem(state, 1);
     const auto mis = [&](const ggml_tensor * t) { return (uint32_t) (get_misalign_bytes(ctx, t) / sizeof(float)); };
 
     vk_op_conv_step_push_constants pc = {
-        ch, n_seqs, (uint32_t) w->ne[0],
+        ch, n_seqs, n_conv, n_tok, kw,
         mis(past), ggml_vk_nb_elem(past, 0), ggml_vk_nb_elem(past, 1), ggml_vk_nb_elem(past, 2),
-        mis(xnew), ggml_vk_nb_elem(xnew, 1), ggml_vk_nb_elem(xnew, 2),
+        mis(xnew), ggml_vk_nb_elem(xnew, 0), ggml_vk_nb_elem(xnew, 1), ggml_vk_nb_elem(xnew, 2),
         mis(w),
-        mis(state), ggml_vk_nb_elem(state, 1),
+        mis(state), s_nb_slot, s_nb_ch, s_nb_seq,
         mis(res), (uint32_t) (res->nb[1] / sizeof(float)),
         mis(dst), (uint32_t) (dst->nb[1] / sizeof(float)),
         ggml_get_op_params_f32(dst, 0),
@@ -15298,8 +15305,8 @@ static bool ggml_vk_can_fuse_situ(const struct ggml_cgraph * cgraph, int node_id
            ggml_are_same_shape(gate, n[8]) && ggml_are_same_shape(up, n[8]);
 }
 
-// CONCAT(past, x_new) -> [views] -> CPY(tail -> state) -> SSM_CONV -> [reshape] -> ADD(residual, conv) -> SCALE, one new token per sequence.
-// Fills k[] with the positions of CPY, SSM_CONV, ADD, SCALE relative to the CONCAT; only no-op view nodes may sit in between.
+// CONCAT(past, x_new) -> [views] -> state store (CPY or ARANGE+SCALE+CAST+SET_ROWS) -> SSM_CONV -> [reshape] -> ADD(residual, conv) -> SCALE, 1..8 new tokens per sequence.
+// Fills k[] with the positions of store, SSM_CONV, ADD, SCALE relative to the CONCAT; only no-op view nodes may sit in between.
 static bool ggml_vk_match_conv_step(const struct ggml_cgraph * cgraph, int i, int k[4]) {
     const ggml_tensor * concat = cgraph->nodes[i];
     if (concat->op != GGML_OP_CONCAT || ggml_get_op_params_i32(concat, 0) != 0 || concat->type != GGML_TYPE_F32 ||
@@ -15310,9 +15317,38 @@ static bool ggml_vk_match_conv_step(const struct ggml_cgraph * cgraph, int i, in
     int found = 0;
     int j = i + 1;
     k[0] = k[1] = k[2] = k[3] = 0;
-    for (; j < cgraph->n_nodes && j < i + 12 && found < 4; ++j) {
+    const ggml_tensor * arange  = nullptr;
+    const ggml_tensor * s_scale = nullptr;
+    const ggml_tensor * s_cast  = nullptr;
+    for (; j < cgraph->n_nodes && j < i + 20 && found < 4; ++j) {
         const ggml_tensor * n = cgraph->nodes[j];
         if (ggml_op_is_empty(n->op)) {
+            continue;
+        }
+        if (found == 0 && n->op == GGML_OP_ARANGE) {
+            arange = n;
+            int step = 0;
+            for (++j; j < cgraph->n_nodes && j < i + 20 && step < 3; ++j) {
+                const ggml_tensor * m = cgraph->nodes[j];
+                if (ggml_op_is_empty(m->op)) {
+                    continue;
+                }
+                if (step == 0 && m->op == GGML_OP_SCALE) {
+                    s_scale = m;
+                } else if (step == 1 && m->op == GGML_OP_CPY) {
+                    s_cast = m;
+                } else if (step == 2 && m->op == GGML_OP_SET_ROWS) {
+                    k[0] = j - i;
+                    found = 1;
+                } else {
+                    return false;
+                }
+                step++;
+            }
+            if (found != 1) {
+                return false;
+            }
+            --j; // loop will ++j
             continue;
         }
         // the state store and the conv are independent: accept them in either order
@@ -15328,49 +15364,84 @@ static bool ggml_vk_match_conv_step(const struct ggml_cgraph * cgraph, int i, in
         k[slot] = j - i;
         found++;
     }
-    if (found < 4) {
+    if (found < 4 || k[3] >= 24) {
         return false;
     }
-    const ggml_tensor * cpy   = cgraph->nodes[i + k[0]];
+    const ggml_tensor * store = cgraph->nodes[i + k[0]];
     const ggml_tensor * ssm   = cgraph->nodes[i + k[1]];
     const ggml_tensor * add   = cgraph->nodes[i + k[2]];
     const ggml_tensor * scale = cgraph->nodes[i + k[3]];
     const ggml_tensor * w     = ssm->src[1];
     const int64_t n_conv = w->ne[0], ch = w->ne[1], n_seqs = concat->ne[2];
-    const ggml_tensor * tail = cpy->src[0];
     const ggml_tensor * past = concat->src[0];
     const ggml_tensor * xnew = concat->src[1];
+    const int64_t n_tok = xnew->ne[0];
     const ggml_tensor * ssm_v = add->src[1];
+    bool store_ok = false;
+    if (store->op == GGML_OP_CPY) {
+        const ggml_tensor * tail = store->src[0];
+        store_ok =
+            tail->view_src == concat && tail->view_offs == (size_t) n_tok * sizeof(float) &&
+            tail->ne[0] == n_conv - 1 && tail->ne[1] == ch && tail->ne[2] == n_seqs &&
+            tail->nb[1] == concat->nb[1] && tail->nb[2] == concat->nb[2] &&
+            store->type == GGML_TYPE_F32 && store->src[1]->type == GGML_TYPE_F32 &&
+            store->ne[0] == (n_conv - 1)*ch && store->ne[1] == n_seqs &&
+            store->nb[0] == sizeof(float) && ggml_nelements(store) == (n_conv - 1)*ch*n_seqs;
+    } else if (store->op == GGML_OP_SET_ROWS && arange && s_scale && s_cast) {
+        const ggml_tensor * windows    = store->src[0];
+        const ggml_tensor * slot_order = store->src[1];
+        const int64_t K  = store->ne[1];
+        const int64_t Kw = windows->ne[1];
+        store_ok =
+            K >= 1 && Kw >= 1 && Kw <= K && Kw <= n_tok &&
+            arange->type == GGML_TYPE_F32 && arange->ne[0] == K && ggml_nelements(arange) == K &&
+            ggml_get_op_params_f32(arange, 0) == 0.0f &&
+            ggml_get_op_params_f32(arange, 1) == (float) K &&
+            ggml_get_op_params_f32(arange, 2) == 1.0f &&
+            s_scale->src[0] == arange && s_scale->type == GGML_TYPE_F32 &&
+            ggml_get_op_params_f32(s_scale, 0) == -1.0f &&
+            ggml_get_op_params_f32(s_scale, 1) == (float) (K - 1) &&
+            s_cast->src[0] == s_scale && s_cast->type == GGML_TYPE_I32 && s_cast->ne[0] == K &&
+            ((slot_order == s_cast && Kw == K) ||
+             (slot_order->view_src == s_cast && slot_order->view_offs == (size_t) (K - Kw) * sizeof(int32_t))) &&
+            slot_order->type == GGML_TYPE_I32 && slot_order->ne[0] == Kw && ggml_nelements(slot_order) == Kw &&
+            windows->view_src == concat && windows->type == GGML_TYPE_F32 &&
+            windows->view_offs == (size_t) (n_tok - (Kw - 1)) * sizeof(float) &&
+            windows->ne[0] == n_conv - 1 && windows->ne[2] == ch && windows->ne[3] == n_seqs &&
+            windows->nb[0] == sizeof(float) && windows->nb[1] == sizeof(float) &&
+            windows->nb[2] == concat->nb[1] && windows->nb[3] == concat->nb[2] &&
+            store->type == GGML_TYPE_F32 && store->ne[0] == n_conv - 1 && store->ne[2] == ch && store->ne[3] == n_seqs &&
+            store->nb[0] == sizeof(float) && (store->nb[1] / sizeof(float)) <= UINT32_MAX;
+    }
     const bool shapes =
-        n_conv >= 2 && n_conv <= 16 && w->type == GGML_TYPE_F32 && ggml_is_contiguous(w) &&
-        concat->ne[0] == n_conv && concat->ne[1] == ch && concat->ne[3] == 1 &&
+        store_ok &&
+        n_conv >= 2 && n_conv <= 16 && n_tok >= 1 && n_tok <= 8 && (n_conv - 1 + n_tok) <= 24 &&
+        w->type == GGML_TYPE_F32 && ggml_is_contiguous(w) &&
+        concat->ne[0] == n_conv - 1 + n_tok && concat->ne[1] == ch && concat->ne[3] == 1 &&
         past->ne[0] == n_conv - 1 && past->ne[1] == ch && past->ne[2] == n_seqs &&
-        xnew->ne[0] == 1 && xnew->ne[1] == ch && xnew->ne[2] == n_seqs &&
+        xnew->ne[1] == ch && xnew->ne[2] == n_seqs && xnew->ne[3] == 1 &&
         ssm->src[0] == concat && ssm->type == GGML_TYPE_F32 &&
-        tail->view_src == concat && tail->view_offs == sizeof(float) && tail->ne[0] == n_conv - 1 && tail->ne[1] == ch && tail->ne[2] == n_seqs &&
-        tail->nb[1] == concat->nb[1] && tail->nb[2] == concat->nb[2] &&
-        cpy->type == GGML_TYPE_F32 && cpy->src[1]->type == GGML_TYPE_F32 && cpy->ne[0] == (n_conv - 1)*ch && cpy->ne[1] == n_seqs &&
-        cpy->nb[0] == sizeof(float) && ggml_nelements(cpy) == (n_conv - 1)*ch*n_seqs &&
         (ssm_v == ssm || ssm_v->view_src == ssm) &&
-        add->src[0]->type == GGML_TYPE_F32 && add->src[0]->ne[0] == ch && ggml_nelements(add->src[0]) == ch*n_seqs && add->src[0]->nb[0] == sizeof(float) &&
+        add->src[0]->type == GGML_TYPE_F32 && add->src[0]->ne[0] == ch && add->src[0]->ne[1] == n_tok*n_seqs &&
+        ggml_nelements(add->src[0]) == ch*n_tok*n_seqs && add->src[0]->nb[0] == sizeof(float) &&
         add->type == GGML_TYPE_F32 && ggml_are_same_shape(add, add->src[0]) &&
         scale->src[0] == add && scale->type == GGML_TYPE_F32 && ggml_get_op_params_f32(scale, 1) == 0.0f &&
-        scale->nb[0] == sizeof(float) && ggml_nelements(scale) == ch*n_seqs && add->ne[1] == n_seqs;
+        scale->nb[0] == sizeof(float) && ggml_nelements(scale) == ch*n_tok*n_seqs && scale->ne[1] == n_tok*n_seqs;
     if (!shapes) {
         return false;
     }
-    // every intermediate (concat, its views, ssm, its reshape, add) must be used only inside the range
+    // every intermediate (concat, arange/scale/cast, their views, ssm, its reshape, add) must be used only inside the range
     const int last = i + k[3];
     for (int a = i; a < last; ++a) {
         const ggml_tensor * n = cgraph->nodes[a];
-        if (n == cpy || (n->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        if (n == store || (n->flags & GGML_TENSOR_FLAG_OUTPUT)) {
             continue;
         }
-        if (ggml_op_is_empty(n->op) && n->view_src != concat && n->view_src != ssm) {
+        if (ggml_op_is_empty(n->op) && n->view_src != concat && n->view_src != ssm && (!s_cast || n->view_src != s_cast)) {
             continue; // views of other tensors (past, x_new, state) are not intermediates
         }
         int uses = 0;
-        for (int b = a + 1; b <= last; ++b) {
+        for (int b = a; b <= last; ++b) {
             for (int s = 0; s < GGML_MAX_SRC; ++s) {
                 uses += cgraph->nodes[b]->src[s] == n;
             }
@@ -16285,7 +16356,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         // the fused result in an elementwise-way. This affects whether the memory for
         // the src is allowed to overlap the memory for the destination.
         // The array is sized to handle the largest fusion (asserted later).
-        bool op_srcs_fused_elementwise[13];
+        bool op_srcs_fused_elementwise[24];
 
         ctx->fused_topk_moe_mode = TOPK_MOE_COUNT;
         ctx->fused_topk_moe_scale = false;

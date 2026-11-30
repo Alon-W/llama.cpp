@@ -303,11 +303,11 @@ struct vk_op_loop_apply_push_constants {
 };
 
 struct vk_op_conv_step_push_constants {
-    uint32_t ch; uint32_t n_seqs; uint32_t n_conv;
+    uint32_t ch; uint32_t n_seqs; uint32_t n_conv; uint32_t n_tok; uint32_t kw;
     uint32_t p_off; uint32_t p_nb0; uint32_t p_nb1; uint32_t p_nb2;
-    uint32_t x_off; uint32_t x_nb1; uint32_t x_nb2;
+    uint32_t x_off; uint32_t x_nb0; uint32_t x_nb1; uint32_t x_nb2;
     uint32_t w_off;
-    uint32_t s_off; uint32_t s_nb1;
+    uint32_t s_off; uint32_t s_nb_slot; uint32_t s_nb_ch; uint32_t s_nb_seq;
     uint32_t r_off; uint32_t r_nb1;
     uint32_t d_off; uint32_t d_nb1;
     float scale;
