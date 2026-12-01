@@ -20,22 +20,26 @@ int32_t mmq_a_store(const int32_t v) {
 // Each iqs value maps to a 32-bit integer
 
 #if defined(DATA_A_Q2_0)
+uint mmq_unpack_q2_0(uint bits) {
+    bits &= 0xffu;
+    bits = (bits | (bits << 12u)) & 0x000f000fu;
+    return (bits | (bits << 6u)) & 0x03030303u;
+}
+
 void block_a_to_shmem(const uint buf_ib, const uint ib, const uint iqs, const bool is_in_bounds) {
     if (is_in_bounds) {
         const uint block_idx = ib / 2;
-        const uint byte_idx = (ib & 1u) * 8u + iqs;
-        const uint bits = uint(data_a[block_idx].qs[byte_idx]);
-        buf_a[buf_ib].qs[iqs] = pack32(i8vec4(
-            int8_t(bits & 3u),
-            int8_t((bits >> 2u) & 3u),
-            int8_t((bits >> 4u) & 3u),
-            int8_t(bits >> 6u)));
+        const uint qs_idx = (ib & 1u) * 4u + iqs;
+        const uint bits = uint(data_a_packed16[block_idx].qs[qs_idx]);
+        buf_a[buf_ib].qs[2u * iqs     ] = int32_t(mmq_unpack_q2_0(bits));
+        buf_a[buf_ib].qs[2u * iqs + 1u] = int32_t(mmq_unpack_q2_0(bits >> 8u));
 
         if (iqs == 0) {
-            buf_a[buf_ib].dm = FLOAT_TYPE(data_a[block_idx].d);
+            buf_a[buf_ib].dm = FLOAT_TYPE(data_a_packed16[block_idx].d);
         }
     } else {
-        buf_a[buf_ib].qs[iqs] = 0;
+        buf_a[buf_ib].qs[2u * iqs     ] = 0;
+        buf_a[buf_ib].qs[2u * iqs + 1u] = 0;
 
         if (iqs == 0) {
             buf_a[buf_ib].dm = FLOAT_TYPE(0.0f);
