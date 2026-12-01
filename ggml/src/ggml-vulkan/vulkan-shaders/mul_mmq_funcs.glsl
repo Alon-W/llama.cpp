@@ -206,17 +206,21 @@ ACC_TYPE mmq_dot_product(const uint ib_a) {
 #endif
 
 #if defined(DATA_A_Q8_0)
-// 2-byte loads for Q8_0 blocks (34 bytes)
+// 2-byte loads for Q8_0 blocks (34 bytes); QUANT_R_MMQ=2 (4 threads/row, 8 weights/thread)
 void block_a_to_shmem(const uint buf_ib, const uint ib, const uint iqs, const bool is_in_bounds) {
     if (is_in_bounds) {
-        buf_a[buf_ib].qs[iqs] = mmq_a_store(pack32(i16vec2(data_a_packed16[ib].qs[iqs * 2],
-                                                           data_a_packed16[ib].qs[iqs * 2 + 1])));
+        const uint q0 = iqs * 4u;
+        buf_a[buf_ib].qs[2u * iqs     ] = mmq_a_store(pack32(i16vec2(data_a_packed16[ib].qs[q0     ],
+                                                                     data_a_packed16[ib].qs[q0 + 1u])));
+        buf_a[buf_ib].qs[2u * iqs + 1u] = mmq_a_store(pack32(i16vec2(data_a_packed16[ib].qs[q0 + 2u],
+                                                                     data_a_packed16[ib].qs[q0 + 3u])));
 
         if (iqs == 0) {
             buf_a[buf_ib].dm = FLOAT_TYPE(data_a_packed16[ib].d);
         }
     } else {
-        buf_a[buf_ib].qs[iqs] = 0;
+        buf_a[buf_ib].qs[2u * iqs     ] = 0;
+        buf_a[buf_ib].qs[2u * iqs + 1u] = 0;
 
         if (iqs == 0) {
             buf_a[buf_ib].dm = FLOAT_TYPE(0.0f);
@@ -754,13 +758,17 @@ ACC_TYPE mmq_dot_product(const uint ib_a) {
 #if defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S) || defined(DATA_A_IQ3_XXS)
 // Each thread fills 8 values (one grid group k = iqs) of a 32-value block. Grid values are unsigned bytes;
 // signs come as 8 bits (7 stored + parity for the ksigns types). Negate with (v ^ -s) - -s as in IQ3_S.
+int32_t iq_neg4_swar(const uint g4, const uint s4) {
+    const uint b = (s4 * 0x00204081u) & 0x01010101u;
+    const uint m = b * 0xFFu;
+    const uint x = g4 ^ m;
+    const uint lo = (x & 0x7F7F7F7Fu) + b;
+    return int32_t(lo ^ (x & 0x80808080u));
+}
+
 void iq_store8(const uint buf_ib, const uint iqs, const uvec2 g, const uint s8) {
-    const ivec4 vals0 = ivec4(unpack8(g.x));
-    const ivec4 vals1 = ivec4(unpack8(g.y));
-    const ivec4 m0 = -(ivec4(s8,      s8 >> 1, s8 >> 2, s8 >> 3) & 1);
-    const ivec4 m1 = -(ivec4(s8 >> 4, s8 >> 5, s8 >> 6, s8 >> 7) & 1);
-    buf_a[buf_ib].qs[2 * iqs    ] = pack32(i8vec4((vals0 ^ m0) - m0));
-    buf_a[buf_ib].qs[2 * iqs + 1] = pack32(i8vec4((vals1 ^ m1) - m1));
+    buf_a[buf_ib].qs[2 * iqs    ] = iq_neg4_swar(g.x, s8 & 0xFu);
+    buf_a[buf_ib].qs[2 * iqs + 1] = iq_neg4_swar(g.y, (s8 >> 4) & 0xFu);
 }
 uint iq_parity8(const uint s7) {
     return s7 | ((bitCount(s7) & 1u) << 7);

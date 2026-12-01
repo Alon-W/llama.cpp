@@ -40,7 +40,7 @@ struct block_a_cache {
     FLOAT_TYPEV2 dm;
 };
 #elif defined(DATA_A_Q8_0)
-#define QUANT_R_MMQ 1
+#define QUANT_R_MMQ 2
 // AMD likes 4, Intel likes 1 and Nvidia likes 2
 // #define BK_STEP 1
 struct block_a_cache {
