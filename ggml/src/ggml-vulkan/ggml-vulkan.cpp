@@ -9575,7 +9575,13 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const uint32_t cm2_min_reuse = KV >= 8192 ? 4096 : 8192;
     // Query reuse must cover the conversion and synchronization cost.
     const bool cm2_dequant_kv = KV >= 4096 && neq1 >= cm2_min_queries && (uint64_t) neq1 * qk_ratio >= cm2_min_reuse;
-    const bool use_dequant_kv = ((k_quant && v_quant) || kv_raw_strided) && neq1 >= 64 &&
+    // On RDNA2 dGPU at head size 128, quantized FA MMQ with shmem_staging=1 beats f16 dequant_kv
+    // across all depths (0..128K, +4.1% pp2048, +12.8% d16k, +2.8% d32k) and saves 128 MiB scratch.
+    const bool rdna2_skip_dequant_128 = ctx->device->vendor_id == VK_VENDOR_ID_AMD &&
+                                        ctx->device->architecture == vk_device_architecture::AMD_RDNA2 &&
+                                        !ctx->device->uma && HSK == 128 && HSV == 128 &&
+                                        k_quant && v_quant;
+    const bool use_dequant_kv = !rdna2_skip_dequant_128 && ((k_quant && v_quant) || kv_raw_strided) && neq1 >= 64 &&
                                 is_dense_kv_cache(k) && is_dense_kv_cache(v) &&
                                 (uint64_t)ggml_nelements(k) * kv_scratch_ts <= ctx->device->properties.limits.maxStorageBufferRange &&
                                 (uint64_t)ggml_nelements(v) * kv_scratch_ts <= ctx->device->properties.limits.maxStorageBufferRange &&
