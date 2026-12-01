@@ -9590,8 +9590,57 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                 (ctx->device->vendor_id != VK_VENDOR_ID_INTEL ||
                                  (ctx->device->coopmat_support && ctx->device->architecture != vk_device_architecture::INTEL_XE1)) &&
                                 (!ctx->device->coopmat2 || cm2_dequant_kv);
-    const ggml_type k_type_eff = (use_dequant_kv && !kv_raw_strided) ? GGML_TYPE_F16 : k->type;
-    const ggml_type v_type_eff = (use_dequant_kv && !kv_raw_strided) ? GGML_TYPE_F16 : v->type;
+    const ggml_type k_type_eff_orig = (use_dequant_kv && !kv_raw_strided) ? GGML_TYPE_F16 : k->type;
+    const ggml_type v_type_eff_orig = (use_dequant_kv && !kv_raw_strided) ? GGML_TYPE_F16 : v->type;
+
+    // Chunked f16 dequant+transpose for long-context quantized KV (>128 MiB cap) on FA_SCALAR:
+    // streams chunk_kv slices through a bounded prealloc_x scratch and combines via fa_split_k_reduce.
+    bool use_chunked_dequant_kv = false;
+    uint32_t chunk_kv = 0;
+    {
+        static const uint64_t chunk_mb = []() -> uint64_t {
+            const char * env = getenv("GGML_VK_FA_CHUNK_DEQUANT_MB");
+            return env ? (uint64_t)strtoull(env, nullptr, 10) : 64ull;
+        }();
+        static const uint32_t force_chunk_kv = []() -> uint32_t {
+            const char * env = getenv("GGML_VK_FA_CHUNK_DEQUANT_KV");
+            return env ? (uint32_t)strtoul(env, nullptr, 10) : 0u;
+        }();
+        // Gate to D>=256 (global attention on Qwen3.5/3.8; D=128 Inkling has 40 SWA layers where
+        // dequantizing masked chunks loses to shmem_staging=1 quantized FA).
+        const bool can_chunk = (!use_dequant_kv || force_chunk_kv > 0) && !kv_raw_strided && k_quant && v_quant && neq1 >= 64 &&
+                               (force_chunk_kv > 0 || (HSK >= 256 && HSV >= 256)) &&
+                               nek3 == 1 && nev3 == 1 &&
+                               is_dense_kv_cache(k) && is_dense_kv_cache(v) &&
+                               ctx->device->pipeline_dequant_transpose[k->type] != nullptr &&
+                               ctx->device->pipeline_dequant_transpose[v->type] != nullptr &&
+                               !ctx->device->coopmat2 && !ctx->device->coopmat1_fa_support &&
+                               (ctx->device->vendor_id != VK_VENDOR_ID_INTEL ||
+                                (ctx->device->coopmat_support && ctx->device->architecture != vk_device_architecture::INTEL_XE1)) &&
+                               (chunk_mb > 0 || force_chunk_kv > 0);
+        if (can_chunk) {
+            const uint64_t bytes_per_kv = ((uint64_t)HSK * nek2 + (uint64_t)HSV * nev2) * sizeof(ggml_fp16_t);
+            uint32_t ckv = force_chunk_kv > 0 ? force_chunk_kv
+                                              : (uint32_t)std::min<uint64_t>((chunk_mb * 1024ull * 1024ull) / bytes_per_kv, KV);
+            ckv = (ckv / 64u) * 64u;
+            const uint64_t min_align = std::max<uint64_t>(1, ctx->device->properties.limits.minStorageBufferOffsetAlignment);
+            const uint32_t n_chunks = ckv >= 64 ? CEIL_DIV(KV, ckv) : 0;
+            const uint64_t c_split_sz = n_chunks > 1 ? ((uint64_t)HSV * ne1 * sizeof(float) + ne1 * sizeof(float) * 2) * n_chunks * ne2 * ne3 : 0;
+            const uint64_t c_dequant_sz = (uint64_t)ckv * bytes_per_kv;
+            if (ckv >= 64 && n_chunks >= 2 && n_chunks <= 255 &&
+                ((uint64_t)ckv * k->nb[1]) % min_align == 0 &&
+                ((uint64_t)ckv * v->nb[1]) % min_align == 0 &&
+                c_dequant_sz <= ctx->device->max_buffer_size &&
+                c_dequant_sz <= ctx->device->max_memory_allocation_size &&
+                c_split_sz <= (128ull * 1024 * 1024) &&
+                c_split_sz <= ctx->device->properties.limits.maxStorageBufferRange) {
+                use_chunked_dequant_kv = true;
+                chunk_kv = ckv;
+            }
+        }
+    }
+    const ggml_type k_type_eff = use_chunked_dequant_kv ? GGML_TYPE_F16 : k_type_eff_orig;
+    const ggml_type v_type_eff = use_chunked_dequant_kv ? GGML_TYPE_F16 : v_type_eff_orig;
 
     // N=32 avoids the cm1 prefill block_rows doubling
     vk_fa_tuning_params tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, 32, KV, k_type_eff, v_type_eff, f32acc, qk_ratio);
@@ -9656,13 +9705,14 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
 
     uint32_t nbk2_eff = (uint32_t)nbk2, nbk3_eff = (uint32_t)nbk3;
     uint32_t nbv2_eff = (uint32_t)nbv2, nbv3_eff = (uint32_t)nbv3;
-    if (use_dequant_kv) {
+    if (use_dequant_kv || use_chunked_dequant_kv) {
         k_stride = HSK;
         v_stride = HSV;
-        nbk2_eff = (uint32_t)((uint64_t)HSK * KV * sizeof(ggml_fp16_t));
-        nbk3_eff = (uint32_t)((uint64_t)HSK * KV * nek2 * sizeof(ggml_fp16_t));
-        nbv2_eff = (uint32_t)((uint64_t)HSV * KV * sizeof(ggml_fp16_t));
-        nbv3_eff = (uint32_t)((uint64_t)HSV * KV * nev2 * sizeof(ggml_fp16_t));
+        const uint64_t kv_eff = use_chunked_dequant_kv ? (uint64_t)chunk_kv : (uint64_t)KV;
+        nbk2_eff = (uint32_t)((uint64_t)HSK * kv_eff * sizeof(ggml_fp16_t));
+        nbk3_eff = (uint32_t)((uint64_t)HSK * kv_eff * nek2 * sizeof(ggml_fp16_t));
+        nbv2_eff = (uint32_t)((uint64_t)HSV * kv_eff * sizeof(ggml_fp16_t));
+        nbv3_eff = (uint32_t)((uint64_t)HSV * kv_eff * nev2 * sizeof(ggml_fp16_t));
     }
     auto fa_aligned = [&](const vk_fa_tuning_params & tp) {
         // CM2 decoded K/V strides count whole blocks and do not need to be multiples of eight blocks.
@@ -9814,7 +9864,10 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
 
     // Try to use split_k when KV is large enough to be worth the overhead.
     // Sparse: split_kv carries n_kv_max, split_k partitions its blocks for occupancy.
-    if (use_sparse) {
+    if (use_chunked_dequant_kv) {
+        split_kv = chunk_kv;
+        split_k = CEIL_DIV(KV, chunk_kv);
+    } else if (use_sparse) {
         split_kv = (uint32_t)n_kv_max;
         const uint32_t total_blocks = CEIL_DIV((uint32_t)n_kv_max, Bc);
         const uint32_t base_wgs = (gqa_ratio > 1 ? workgroups_x : Tr) * workgroups_y * workgroups_z;
@@ -9834,7 +9887,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         }
     }
 
-    if (!use_sparse && split_k > 1) {
+    if (!use_chunked_dequant_kv && !use_sparse && split_k > 1) {
         // Try to evenly split KV into split_k chunks, but it needs to be a multiple
         // of "align", so recompute split_k based on that.
         split_kv = ROUNDUP_POW2(std::max(1u, KV / split_k), alignment);
@@ -9937,7 +9990,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         ctx->prealloc_y_last_tensor_used = nullptr;
     }
 
-    if (use_dequant_kv) {
+    if (use_dequant_kv && !use_chunked_dequant_kv) {
         const uint64_t k_sz = (uint64_t)ggml_nelements(k) * kv_scratch_ts;
         const uint64_t v_sz = (uint64_t)ggml_nelements(v) * kv_scratch_ts;
         if (ctx->prealloc_size_x < k_sz + v_sz) {
@@ -10101,6 +10154,67 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                 { q_buf, k_buf, v_buf, mask_buf, sinks_buf, dst_buf },
                 pc_xe_fa, { (uint32_t)neq2, (uint32_t)neq1, (uint32_t)neq3 });
         }
+    } else if (use_chunked_dequant_kv) {
+        vk_pipeline tr_k = ctx->device->pipeline_dequant_transpose[k->type];
+        vk_pipeline tr_v = ctx->device->pipeline_dequant_transpose[v->type];
+        ggml_pipeline_request_descriptor_sets(ctx, tr_k, split_k);
+        ggml_pipeline_request_descriptor_sets(ctx, tr_v, split_k);
+        ggml_pipeline_request_descriptor_sets(ctx, pipeline, split_k);
+        ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_flash_attn_split_k_reduce, 1);
+
+        const uint64_t max_chunk_sz = ((uint64_t)HSK * nek2 + (uint64_t)HSV * nev2) * chunk_kv * sizeof(ggml_fp16_t);
+        if (ctx->prealloc_size_x < max_chunk_sz) {
+            ctx->prealloc_size_x = max_chunk_sz;
+            ggml_vk_preallocate_buffers(ctx, subctx);
+        }
+        if (ctx->prealloc_split_k_need_sync) {
+            ggml_vk_sync_buffers(ctx, subctx);
+        }
+
+        vk_subbuffer split_k_buf = ggml_vk_subbuffer(ctx, ctx->prealloc_split_k, 0);
+        const uint32_t dispatch_x = Tr * pipeline->wg_denoms[0];
+
+        for (uint32_t c = 0; c < split_k; ++c) {
+            const uint32_t kv_start = c * chunk_kv;
+            const uint32_t kv_len   = std::min<uint32_t>(chunk_kv, KV - kv_start);
+            const uint64_t k_c_sz   = (uint64_t)HSK * nek2 * kv_len * sizeof(ggml_fp16_t);
+            const uint64_t v_c_sz   = (uint64_t)HSV * nev2 * kv_len * sizeof(ggml_fp16_t);
+            const uint32_t k_c_nel  = (uint32_t)((uint64_t)HSK * nek2 * kv_len);
+            const uint32_t v_c_nel  = (uint32_t)((uint64_t)HSV * nev2 * kv_len);
+
+            vk_subbuffer k_src = { k_buf.buffer, k_buf.offset + (uint64_t)kv_start * k->nb[1], (uint64_t)kv_len * k->nb[1] };
+            vk_subbuffer v_src = { v_buf.buffer, v_buf.offset + (uint64_t)kv_start * v->nb[1], (uint64_t)kv_len * v->nb[1] };
+            vk_subbuffer k_dst = { ctx->prealloc_x, 0,      k_c_sz };
+            vk_subbuffer v_dst = { ctx->prealloc_x, k_c_sz, v_c_sz };
+
+            if (c > 0 || ctx->prealloc_x_need_sync) {
+                ggml_vk_sync_buffers(ctx, subctx);
+            }
+            { const std::vector<uint32_t> tr_pc = { (uint32_t)HSK, (uint32_t)nek2, kv_len, 0, k_c_nel };
+              ggml_vk_dispatch_pipeline(ctx, subctx, tr_k, { k_src, k_dst }, tr_pc, { k_c_nel, 1, 1 }); }
+            { const std::vector<uint32_t> tr_pc = { (uint32_t)HSV, (uint32_t)nev2, kv_len, 0, v_c_nel };
+              ggml_vk_dispatch_pipeline(ctx, subctx, tr_v, { v_src, v_dst }, tr_pc, { v_c_nel, 1, 1 }); }
+            ggml_vk_sync_buffers(ctx, subctx);
+
+            vk_flash_attn_push_constants pc_c = pc;
+            pc_c.nb12 = (uint32_t)((uint64_t)HSK * kv_len * sizeof(ggml_fp16_t));
+            pc_c.nb13 = (uint32_t)((uint64_t)HSK * kv_len * nek2 * sizeof(ggml_fp16_t));
+            pc_c.nb22 = (uint32_t)((uint64_t)HSV * kv_len * sizeof(ggml_fp16_t));
+            pc_c.nb23 = (uint32_t)((uint64_t)HSV * kv_len * nev2 * sizeof(ggml_fp16_t));
+            pc_c.mask_n_head_log2 = mask_n_head_log2 | (1u << 25) | ((c & 0xFFu) << 16);
+
+            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+                                      {q_buf, k_dst, v_dst, mask_buf, sinks_buf, split_k_buf, mask_opt_buf, sparse_buf, rel_table_buf, rel_pos_buf, rel_sub_buf},
+                                      pc_c, { dispatch_x, workgroups_y, workgroups_z });
+        }
+
+        ggml_vk_sync_buffers(ctx, subctx);
+        const vk_op_flash_attn_split_k_reduce_push_constants pc2 = { HSV, (uint32_t)ne1, (uint32_t)ne2, (uint32_t)ne3, split_k, (sinks != nullptr) };
+        ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_flash_attn_split_k_reduce,
+                                  {split_k_buf, sinks_buf, dst_buf},
+                                  pc2, { (uint32_t)ne1, HSV, (uint32_t)(ne2 * ne3) });
+        ctx->prealloc_x_need_sync = true;
+        ctx->prealloc_split_k_need_sync = true;
     } else if (split_k > 1) {
         ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_flash_attn_split_k_reduce, 1);
 

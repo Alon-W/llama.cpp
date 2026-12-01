@@ -82,6 +82,7 @@ layout (push_constant) uniform parameter {
 } p;
 
 #define SINK_ENABLE_BIT (1<<24)
+#define CHUNKED_DEQUANT_BIT (1u<<25)
 #define N_LOG2_MASK 0xFFFF
 
 layout (binding = 4) readonly buffer S {float data_s[];};
@@ -191,7 +192,11 @@ void init_indices()
     N = p.N;
     KV = p.KV;
 
-    if (p.k_num > 1) {
+    if ((p.mask_n_head_log2 & CHUNKED_DEQUANT_BIT) != 0u) {
+        i = gl_WorkGroupID.x;
+        gqa_iq1 = 0;
+        split_k_index = (p.mask_n_head_log2 >> 16) & 0xFFu;
+    } else if (p.k_num > 1) {
         if (p.gqa_ratio > 1) {
             i = 0;
             // batch and split_k share gl_WorkGroupID.x
