@@ -110,7 +110,7 @@ struct block_a_cache {
     FLOAT_TYPEV2 dm;
 };
 #elif defined(DATA_A_Q6_K)
-#define QUANT_R_MMQ 1
+#define QUANT_R_MMQ 2
 struct block_a_cache {
     int32_t qs[8];
     FLOAT_TYPEV2 d_scales;

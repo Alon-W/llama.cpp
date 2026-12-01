@@ -607,33 +607,45 @@ ACC_TYPE mmq_dot_product(const uint ib_a) {
 #endif
 
 #if defined(DATA_A_Q6_K)
-// 2-byte loads for Q6_K blocks (210 bytes)
+// 2-byte loads for Q6_K blocks (210 bytes); QUANT_R_MMQ=2 (4 threads/row, 8 weights/thread)
+int32_t mmq_unpack_q6_k_4(const uint ql32, const uint qh32, const uint ql_shift, const uint qh_shift) {
+    const uint q = ((ql32 >> ql_shift) & 0x0F0F0F0Fu) | (((qh32 >> qh_shift) & 0x03030303u) << 4);
+    if (MMQ_SUDOT) {
+        return int32_t(q);
+    }
+    const uint neg = (~q) & 0x20202020u;
+    return int32_t((q & 0x1F1F1F1Fu) | neg | (neg << 1) | (neg << 2));
+}
+
 void block_a_to_shmem(const uint buf_ib, const uint ib, const uint iqs, const bool is_in_bounds) {
     if (is_in_bounds) {
         const uint ib_k = ib / 8;
-        const uint iqs_k = (ib % 8) * 8 + iqs;
+        const uint ib_sub = ib % 8;
+        const uint iqs0 = 2u * iqs;
+        const uint iqs_k0 = ib_sub * 8u + iqs0;
 
-        const uint ql_idx = (iqs_k / 32) * 16 + iqs_k % 16;
-        const uint ql_shift = ((iqs_k % 32) / 16) * 4;
+        const uint ql_base = (iqs_k0 / 32u) * 16u + (iqs_k0 % 16u);
+        const uint ql_shift = ((iqs_k0 % 32u) / 16u) * 4u;
+        const uint qh_base = (iqs_k0 / 32u) * 8u + iqs0;
+        const uint qh_shift = ((iqs_k0 % 32u) / 8u) * 2u;
 
-        const uint qh_idx = (iqs_k / 32) * 8 + iqs;
-        const uint qh_shift = ((iqs_k % 32) / 8) * 2;
+        const uint ql0 = pack32(u16vec2(data_a_packed16[ib_k].ql[ql_base * 2u     ], data_a_packed16[ib_k].ql[ql_base * 2u + 1u]));
+        const uint qh0 = pack32(u16vec2(data_a_packed16[ib_k].qh[qh_base * 2u     ], data_a_packed16[ib_k].qh[qh_base * 2u + 1u]));
+        const uint ql1 = pack32(u16vec2(data_a_packed16[ib_k].ql[ql_base * 2u + 2u], data_a_packed16[ib_k].ql[ql_base * 2u + 3u]));
+        const uint qh1 = pack32(u16vec2(data_a_packed16[ib_k].qh[qh_base * 2u + 2u], data_a_packed16[ib_k].qh[qh_base * 2u + 3u]));
 
-        const i8vec2 vals00 = (unpack8(int32_t((data_a_packed16[ib_k].ql[ql_idx * 2    ] >> ql_shift) & uint16_t(0x0F0F))).xy |
-                              unpack8(int32_t(((data_a_packed16[ib_k].qh[qh_idx * 2    ] >> qh_shift) & uint16_t(0x0303)) << 4)).xy);
-        const i8vec2 vals01 = (unpack8(int32_t((data_a_packed16[ib_k].ql[ql_idx * 2 + 1] >> ql_shift) & uint16_t(0x0F0F))).xy |
-                              unpack8(int32_t(((data_a_packed16[ib_k].qh[qh_idx * 2 + 1] >> qh_shift) & uint16_t(0x0303)) << 4)).xy);
-        // MMQ_SUDOT keeps the quants unsigned and subtracts 32 times the B sum
-        buf_a[buf_ib].qs[iqs] = MMQ_SUDOT ? pack32(i8vec4(vals00, vals01)) : pack32(i8vec4(vals00 - int8_t(32), vals01 - int8_t(32)));
+        buf_a[buf_ib].qs[iqs0     ] = mmq_unpack_q6_k_4(ql0, qh0, ql_shift, qh_shift);
+        buf_a[buf_ib].qs[iqs0 + 1u] = mmq_unpack_q6_k_4(ql1, qh1, ql_shift, qh_shift);
 
         if (iqs == 0) {
-            const uint is = iqs_k / 4;
-            const i8vec2 scales = unpack8(int32_t(data_a_packed16[ib_k].scales[is / 2])).xy;
+            const uint is = ib_sub * 2u;
+            const i8vec2 scales = unpack8(int32_t(data_a_packed16[ib_k].scales[is / 2u])).xy;
 
             buf_a[buf_ib].d_scales = FLOAT_TYPEV2(float(data_a_packed16[ib_k].d) * vec2(scales));
         }
     } else {
-        buf_a[buf_ib].qs[iqs] = 0;
+        buf_a[buf_ib].qs[2u * iqs     ] = 0;
+        buf_a[buf_ib].qs[2u * iqs + 1u] = 0;
 
         if (iqs == 0) {
             buf_a[buf_ib].d_scales = FLOAT_TYPEV2(0.0f);
