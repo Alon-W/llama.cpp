@@ -1288,6 +1288,14 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
 
     result.shmem_staging = (device->vendor_id == VK_VENDOR_ID_NVIDIA && hsk < 256 && hsv < 256) ? 1 : 0;
 
+    // RDNA2 dGPU, quantized K/V prefill at head size 128 (e.g. >32K context past the 128 MiB dequant scratch cap):
+    // row_split=8 otherwise dequantizes K/V 8x redundantly; staging in LDS cuts FA time ~2.35x (+47.5% pp512@d32k).
+    const bool rdna2_fa_quant_stage = is_rdna2 && n_rows >= 64 && hsk == 128 && hsv == 128 &&
+                                      (ggml_is_quantized(k_type) || ggml_is_quantized(v_type));
+    if (rdna2_fa_quant_stage) {
+        result.shmem_staging = 1;
+    }
+
     if (!reduce_block_rows && result.block_rows > 1 && !ggml_vk_flash_attn_scalar_shmem_support(device, result, hsk, hsv, f32acc, k_type, v_type)) {
         result.block_rows /= 2;
     }
@@ -1306,7 +1314,7 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
     // at once and end up thrashing the cache. Fix this by setting a large (unused) shmem buffer that reduces occupancy.
     // This targets an occupancy of 4 subgroups per SIMD.
     if (device->vendor_id == VK_VENDOR_ID_AMD && device->properties.limits.maxComputeSharedMemorySize == 65536) {
-        if (device->architecture != AMD_GCN && n_rows >= 64 && hsk <= 128) {
+        if (device->architecture != AMD_GCN && n_rows >= 64 && hsk <= 128 && !rdna2_fa_quant_stage) {
             // 30kb target for hsk > 64, 26kb for <= 64 due to smaller workgroup size
             // Values are guessed, tested on RDNA2
             result.limit_occupancy_shmem = (hsk <= 64 ? 26 : 30) * 1024 / 4 / 4;
