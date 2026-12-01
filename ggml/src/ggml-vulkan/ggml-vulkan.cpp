@@ -2184,6 +2184,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             // Doubles A-weight reuse vs 64x64 while keeping sums[32] and 27.6 KB LDS (2 WG/WGP).
             l_warptile_mmq_int   = { 256, 64, 128, 32, 32, 32, 2, 2, 2, 1, 32 };
             l_warptile_mmq_int_k = { 256, 64, 128, 32, 32, 32, 2, 2, 2, 1, 32 };
+            // RDNA2 integer MUL_MAT_ID medium tile: 64x64 with BS=256 and WARP=32 (8 virtual warps, 16 outputs/thread).
+            // Halves VGPR accumulators (sums[16]) and gives WN=16 early-out granularity for sparse MoE routing.
+            m_warptile_mmqid_int   = { 256, 64, 64, 32, 32, 16, 1, 2, 2, 1, 32 };
+            m_warptile_mmqid_int_k = { 256, 64, 64, 32, 32, 16, 1, 2, 2, 1, 32 };
         }
         if ((device->architecture == AMD_GCN) && (device->driver_id != vk::DriverId::eAmdProprietary)) {
             m_warptile_mmq = m_warptile_mmq_int = { 256, 64, 64, 32, 16, 16, 2, 2, 2, 1, 16 };
