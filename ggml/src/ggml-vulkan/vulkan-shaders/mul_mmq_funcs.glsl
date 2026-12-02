@@ -559,8 +559,10 @@ void block_a_to_shmem(const uint buf_ib, const uint ib, const uint iqs, const bo
         const uint qh_idx = iqs * QUANT_R_MMQ;
         const uint qh_shift = iqs_k / 8;
 
-        buf_a[buf_ib].qs[iqs] = int32_t(((data_a_packed32[ib_k].qs[qs_idx] >> qs_shift) & 0x0F0F0F0F) |
-                                       (((data_a_packed32[ib_k].qh[qh_idx] >> qh_shift) & 0x01010101) << 4));
+        buf_a[buf_ib].qs[iqs * 2    ] = int32_t(((data_a_packed32[ib_k].qs[qs_idx    ] >> qs_shift) & 0x0F0F0F0F) |
+                                               (((data_a_packed32[ib_k].qh[qh_idx    ] >> qh_shift) & 0x01010101) << 4));
+        buf_a[buf_ib].qs[iqs * 2 + 1] = int32_t(((data_a_packed32[ib_k].qs[qs_idx + 1] >> qs_shift) & 0x0F0F0F0F) |
+                                               (((data_a_packed32[ib_k].qh[qh_idx + 1] >> qh_shift) & 0x01010101) << 4));
     #endif
 
         if (iqs == 0) {
@@ -577,7 +579,12 @@ void block_a_to_shmem(const uint buf_ib, const uint ib, const uint iqs, const bo
             buf_a[buf_ib].dm = FLOAT_TYPEV2(vec2(data_a_packed32[ib_k].dm) * vec2(scale_dm));
         }
     } else {
+    #if defined(DATA_A_Q5_K)
+        buf_a[buf_ib].qs[iqs * 2    ] = 0;
+        buf_a[buf_ib].qs[iqs * 2 + 1] = 0;
+    #else
         buf_a[buf_ib].qs[iqs] = 0;
+    #endif
 
         if (iqs == 0) {
             buf_a[buf_ib].dm = FLOAT_TYPEV2(0.0f);
@@ -588,7 +595,11 @@ void block_a_to_shmem(const uint buf_ib, const uint ib, const uint iqs, const bo
 void block_a_to_registers(const uint reg_ib, const uint buf_ib) {
     cache_a[reg_ib].dm = buf_a[buf_ib].dm;
 
+#if defined(DATA_A_Q5_K)
+    [[unroll]] for (uint iqs = 0; iqs < 8; iqs++) {
+#else
     [[unroll]] for (uint iqs = 0; iqs < 8 / QUANT_R_MMQ; iqs++) {
+#endif
         cache_a[reg_ib].qs[iqs] = buf_a[buf_ib].qs[iqs];
     }
 }
