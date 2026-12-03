@@ -214,6 +214,19 @@ FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint iqs) {
     // 2 quants per call => divide sums by 8/2 = 4
     return mul_q8_1(q_sum, get_dm(ib_a), cache_b_ds, 4);
 }
+#if defined(DATA_A_Q4_0)
+#define HAS_MMVQ_COLS
+void mmvq_dot_product_cols(const uint ib_a, const uint iqs, inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint row_idx) {
+    const i32vec2 data_a_qs = repack(ib_a, iqs);
+    const float da = float(get_dm(ib_a));
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        int32_t q_sum = 0;
+        q_sum += dotPacked4x8EXT(data_a_qs.x, cache_b_qs_cols[j][0]);
+        q_sum += dotPacked4x8EXT(data_a_qs.y, cache_b_qs_cols[j][1]);
+        temp[j][row_idx] += mul_q8_1(q_sum, da, cache_b_ds_cols[j], 4);
+    }
+}
+#endif
 #endif
 
 #if defined(DATA_A_Q2_K)
