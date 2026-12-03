@@ -1272,6 +1272,14 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
         result.row_split      = 4;
         result.block_rows     = 32;
         result.block_cols     = 16;
+    } else if (is_rdna2 && n_rows > 8 && n_rows <= 32 && ((hsk == 256 && hsv == 256) || (hsk == 128 && hsv == 128))) {
+        // RDNA2 dGPU, multi-token GQA decode (speculative verify pp2..pp8):
+        // 4 subgroups share K/V in LDS across neq1 tokens x gqa_ratio heads.
+        result.subgroup_size  = 32;
+        result.workgroup_size = 128;
+        result.row_split      = 4;
+        result.block_rows     = ((n_rows + 3u) / 4u) * 4u;
+        result.block_cols     = (hsk == 256) ? 16 : 32;
     } else if (is_rdna2 && n_rows > 1 && n_rows <= 8 && ((hsk == 256 && hsv == 256) || (hsk == 128 && hsv == 128))) {
         // RDNA2 dGPU, decode/GQA at head size 128/256: row_split=1 avoids 4x redundant K/V dequant
         // with SHMEM_STAGING=0; keep Br >= n_rows (tight Br=3/4/6/8) to minimize VGPRs.
@@ -1290,7 +1298,9 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
 
     // RDNA2 dGPU, quantized K/V prefill at head size 128 (e.g. >32K context past the 128 MiB dequant scratch cap):
     // row_split=8 otherwise dequantizes K/V 8x redundantly; staging in LDS cuts FA time ~2.35x (+47.5% pp512@d32k).
-    const bool rdna2_fa_quant_stage = is_rdna2 && n_rows >= 64 && hsk == 128 && hsv == 128 &&
+    const bool rdna2_fa_quant_stage = is_rdna2 &&
+                                      ((n_rows >= 64 && hsk == 128 && hsv == 128) ||
+                                       (n_rows > 8 && n_rows <= 32 && ((hsk == 256 && hsv == 256) || (hsk == 128 && hsv == 128)))) &&
                                       (ggml_is_quantized(k_type) || ggml_is_quantized(v_type));
     if (rdna2_fa_quant_stage) {
         result.shmem_staging = 1;
@@ -9656,6 +9666,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     vk_fa_tuning_params tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, 32, KV, k_type_eff, v_type_eff, f32acc, qk_ratio);
     const uint32_t max_gqa = std::min(tuning_params.block_rows, 32u);
 
+    bool gqa_multi_tok = false;
     if (!rel_table && N <= 8 && qk_ratio > 1 && qk_ratio <= max_gqa &&
         qk_ratio * nek2 == neq2 && nek2 == nev2 && (nem2 <= 1 || (nem2 == neq2 && mask->ne[3] == neq3 && !ctx->device->coopmat2 && !ctx->device->coopmat1_fa_support))) {
         // a mask per head (relative-position bias) keeps the grouping: the shader steps the mask by one head per row
@@ -9663,7 +9674,20 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         // workgroups proportionally in y dimension. The shader will detect gqa_ratio > 1
         // and change addressing calculations to index Q's dimension 2.
         gqa_ratio = qk_ratio;
-        N = gqa_ratio;
+        const bool is_rdna2 = ctx->device->vendor_id == VK_VENDOR_ID_AMD &&
+                              ctx->device->architecture != AMD_GCN &&
+                              ctx->device->architecture != AMD_RDNA3 &&
+                              ctx->device->architecture != AMD_RDNA4 && !ctx->device->uma;
+        const int32_t n_kv_max_hint = mask ? ggml_get_op_params_i32(dst, 4) : 0;
+        if (is_rdna2 && tuning_params.path == FA_SCALAR && neq1 > 1 && nem2 <= 1 && n_kv_max_hint == 0 &&
+            neq1 * qk_ratio <= 32 && ((HSK == 256 && HSV == 256) || (HSK == 128 && HSV == 128)) &&
+            KV >= 1024 && (nbq1 % 16) == 0 && (nbq2 % 16) == 0) {
+            gqa_multi_tok = true;
+            N = gqa_ratio * (uint32_t)neq1;
+            workgroups_x = 1;
+        } else {
+            N = gqa_ratio;
+        }
         workgroups_y /= gqa_ratio;
     }
 
@@ -10056,7 +10080,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         v_buf = v_dst;
     }
 
-    uint32_t mask_n_head_log2 = ((sinks != nullptr) << 24) | n_head_log2;
+    uint32_t mask_n_head_log2 = ((sinks != nullptr) << 24) | (gqa_multi_tok ? (1u << 26) : 0u) | n_head_log2;
 
     if (use_mask_opt)
     {

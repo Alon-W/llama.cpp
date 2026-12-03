@@ -110,21 +110,25 @@ void main() {
 
 #define tile_row(r) (row_tid * rows_per_thread + (r))
 
+    const bool gqa_multi = (p.mask_n_head_log2 & GQA_MULTI_TOK_BIT) != 0u;
     uint32_t q_offset = gqa_iq1*p.nb01 + (iq2*p.nb02 + iq3*p.nb03) / 4;
 
     [[unroll]] for (uint32_t idx = 0; idx < Br * HSK / 4; idx += gl_WorkGroupSize.x) {
         uint32_t d = (idx + tid) % (HSK / 4);
         uint32_t r = (idx + tid) / (HSK / 4);
         const bool is_in_bounds = r < Br && d < HSK / 4 && i * Br + r < N;
+        const uint32_t q_row_v4 = gqa_multi
+            ? (q_offset + (r / p.gqa_ratio) * p.nb01 + (r % p.gqa_ratio) * (p.nb02 / 4)) / 4
+            : (q_offset / 4 + (i * Br + r) * q_stride / 4);
 #ifndef MMQ
         if (is_in_bounds) {
-            Qf[r * qf_stride + d] = FLOAT_TYPEV4(data_qv4[q_offset / 4 + (i * Br + r) * q_stride / 4 + d] * p.scale);
+            Qf[r * qf_stride + d] = FLOAT_TYPEV4(data_qv4[q_row_v4 + d] * p.scale);
         }
 #else
         const uint buf_ib = r * qf_stride + d / 8;
         const uint buf_iqs = d % 8;
 
-        vec4 vals = is_in_bounds ? data_qv4[q_offset / 4 + (i * Br + r) * q_stride / 4 + d] * p.scale : vec4(0.0f);
+        vec4 vals = is_in_bounds ? data_qv4[q_row_v4 + d] * p.scale : vec4(0.0f);
         const vec4 abs_vals = abs(vals);
 
         const float thread_max = max(max(abs_vals.x, abs_vals.y), max(abs_vals.z, abs_vals.w));
@@ -218,7 +222,7 @@ void main() {
                     if (idx + tid < Bc * Br) {
                         uint32_t kcol;
                         bool kv_active = fa_kv_index(j * Bc + c, kcol);
-                        if (kv_active && (!nem1_bounds_check || i * Br + r < p.nem1)) {
+                        if (kv_active && (!nem1_bounds_check || i * Br + r < p.nem1) && (!gqa_multi || r < N)) {
                             FLOAT_TYPE m;
                             if (REL_POS) {
                                 const uint32_t t = i * Br + r;
@@ -228,6 +232,8 @@ void main() {
                                     b -= data_rs[iq2 + t * p.neq2];
                                 }
                                 m = FLOAT_TYPE(round_to_f16(b + float(data_m[m_offset + t * m_stride + kcol])));
+                            } else if (gqa_multi) {
+                                m = FLOAT_TYPE(data_m[m_offset + (r / p.gqa_ratio) * KV + kcol]);
                             } else {
                                 m = FLOAT_TYPE(data_m[m_offset + (i * Br + r) * m_stride + kcol]);
                             }
@@ -715,7 +721,23 @@ void main() {
     // If there is split_k, then the split_k resolve shader does the final
     // division by L. Store the intermediate O value and per-row m and L values.
     if (p.k_num > 1) {
-        if (p.gqa_ratio > 1) {
+        if (gqa_multi) {
+            [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
+                const uint row = tile_row(r);
+                if (row < N) {
+                    const uint32_t tok = row / p.gqa_ratio;
+                    const uint32_t gh  = row % p.gqa_ratio;
+                    const uint32_t o_off = HSV * p.ne1 * (split_k_index + p.k_num * (tok + p.ne2 * iq3)) / 4;
+                    [[unroll]] for (uint32_t d = 0; d < HSV_per_thread / 4; ++d) {
+                        const uint32_t d_idx = v_contig_q4_0 ? (d_tid * (HSV_per_thread / 4) + d) : (d * D_split + d_tid);
+                        gqaStore(gh, d_idx, Of[r][d], o_off, iq2, p.gqa_ratio);
+                    }
+                    const uint32_t lm_off = HSV * p.ne1 * p.k_num * p.ne2 * p.ne3 + p.ne1 * 2 * (split_k_index + p.k_num * (tok + p.ne2 * iq3));
+                    perElemOpStoreCol0(gh, 0u, ACC_TYPE(Lf[r]), lm_off, iq2, p.gqa_ratio);
+                    perElemOpStoreCol0(gh, 0u, ACC_TYPE(Mf[r]), lm_off + p.ne1, iq2, p.gqa_ratio);
+                }
+            }
+        } else if (p.gqa_ratio > 1) {
             // note: O and Q have swapped coord 1,2.
             uint32_t o_offset = HSV * p.ne1 * (split_k_index + p.k_num * (gqa_iq1 + p.ne2 * iq3)) / 4;
 
@@ -798,7 +820,20 @@ void main() {
 
     uint32_t o_offset = (gqa_iq1*p.ne1*HSV + iq3*p.ne2*p.ne1*HSV) / 4;
 
-    if (p.gqa_ratio > 1) {
+    if (gqa_multi) {
+        [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
+            const uint row = tile_row(r);
+            if (row < N) {
+                const uint32_t tok = row / p.gqa_ratio;
+                const uint32_t gh  = row % p.gqa_ratio;
+                const uint32_t o_off = (tok * p.ne1 * HSV + iq3 * p.ne2 * p.ne1 * HSV) / 4;
+                [[unroll]] for (uint32_t d = 0; d < HSV_per_thread / 4; ++d) {
+                    const uint32_t d_idx = v_contig_q4_0 ? (d_tid * (HSV_per_thread / 4) + d) : (d * D_split + d_tid);
+                    gqaStore(gh, d_idx, Of[r][d], o_off, iq2, p.gqa_ratio);
+                }
+            }
+        }
+    } else if (p.gqa_ratio > 1) {
         [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
             const uint row = tile_row(r);
             if (row < N) {

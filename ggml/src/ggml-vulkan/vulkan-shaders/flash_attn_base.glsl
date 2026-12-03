@@ -83,6 +83,7 @@ layout (push_constant) uniform parameter {
 
 #define SINK_ENABLE_BIT (1<<24)
 #define CHUNKED_DEQUANT_BIT (1u<<25)
+#define GQA_MULTI_TOK_BIT (1u<<26)
 #define N_LOG2_MASK 0xFFFF
 
 layout (binding = 4) readonly buffer S {float data_s[];};
