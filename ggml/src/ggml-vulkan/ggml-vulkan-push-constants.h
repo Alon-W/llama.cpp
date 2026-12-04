@@ -318,6 +318,16 @@ struct vk_op_conv_step_push_constants {
     float scale;
 };
 
+struct vk_op_conv_replay_silu_push_constants {
+    uint32_t ch; uint32_t n_seqs; uint32_t n_conv; uint32_t n_tok; uint32_t n_dst;
+    uint32_t h_off; uint32_t h_nb1; uint32_t h_nb2;
+    uint32_t i_off; uint32_t i_nb1;
+    uint32_t x_off; uint32_t x_nb1; uint32_t x_nb2;
+    uint32_t w_off; uint32_t w_nb1;
+    uint32_t s_off; uint32_t s_nb1; uint32_t s_nb2;
+    uint32_t d_off; uint32_t d_nb1; uint32_t d_nb2;
+};
+
 struct vk_op_ablate_push_constants {
     uint32_t ne00;
     uint32_t nb01; uint32_t nb02; uint32_t nb03;

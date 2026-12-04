@@ -1089,6 +1089,7 @@ void process_shaders() {
     string_to_spv("loop_gate_f32", "loop_gate.comp", {});
     string_to_spv("loop_apply_f32", "loop_apply.comp", {});
     string_to_spv("conv_step_f32", "conv_step.comp", {});
+    string_to_spv("conv_replay_silu_f32", "conv_replay_silu.comp", {});
     string_to_spv("rel_pos_mask_f16_f16", "rel_pos_mask.comp", {{"M_TYPE", "float16_t"}, {"D_TYPE", "float16_t"}});
     string_to_spv("rel_pos_mask_f32_f16", "rel_pos_mask.comp", {{"M_TYPE", "float"},     {"D_TYPE", "float16_t"}});
     string_to_spv("inkling_ew_f32", "inkling_ew.comp", {});

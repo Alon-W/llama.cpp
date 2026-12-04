@@ -1,0 +1,75 @@
+#version 450
+
+// Fused Qwen3.5/3.8 GDN conv replay + state store + 1D conv + SiLU, one thread per (channel, seq):
+//   buf[0..n_conv-1]         = hist[c, win_cols[j], s]              (GET_ROWS)
+//   buf[n_conv..n_conv+n_tok-1] = x[c, t, s]                        (CONCAT dim=1)
+//   hist_dst[c, 0..n_dst-1, s]  = buf[n_conv+n_tok-n_dst .. end]    (CPY tail -> hist_dst)
+//   dst[c, t, s]                = silu(sum_{j=0..kw-1} buf[t+j] * w[j, c]) (TRANSPOSE + CONT + SSM_CONV + SILU)
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter
+{
+    uint ch; uint n_seqs; uint n_conv; uint n_tok; uint n_dst;
+    uint h_off; uint h_nb1; uint h_nb2;
+    uint i_off; uint i_nb1;
+    uint x_off; uint x_nb1; uint x_nb2;
+    uint w_off; uint w_nb1;
+    uint s_off; uint s_nb1; uint s_nb2;
+    uint d_off; uint d_nb1; uint d_nb2;
+};
+
+layout(binding = 0, std430) readonly  buffer H { float data_h[]; };
+layout(binding = 1, std430) readonly  buffer I { int   data_i[]; };
+layout(binding = 2, std430) readonly  buffer X { float data_x[]; };
+layout(binding = 3, std430) readonly  buffer W { float data_w[]; };
+layout(binding = 4, std430) writeonly buffer S { float data_s[]; };
+layout(binding = 5, std430) writeonly buffer D { float data_d[]; };
+
+void main() {
+    const uint idx = gl_GlobalInvocationID.x;
+    if (idx >= ch * n_seqs) {
+        return;
+    }
+    const uint c = idx % ch;
+    const uint s = idx / ch;
+
+    float buf[16];
+    const uint hb = h_off + c + s * h_nb2;
+    const uint ib = i_off + s * i_nb1;
+    for (uint j = 0; j < n_conv; ++j) {
+        const uint col = uint(data_i[ib + j]);
+        buf[j] = data_h[hb + col * h_nb1];
+    }
+
+    const uint xb = x_off + c + s * x_nb2;
+    for (uint t = 0; t < n_tok; ++t) {
+        buf[n_conv + t] = data_x[xb + t * x_nb1];
+    }
+
+    const uint sb = s_off + c + s * s_nb2;
+    const uint tail_start = n_conv + n_tok - n_dst;
+    for (uint j = 0; j < n_dst; ++j) {
+        data_s[sb + j * s_nb1] = buf[tail_start + j];
+    }
+
+    const uint kw = n_conv + 1u;
+    const uint wb = w_off + c * w_nb1;
+    const uint db = d_off + c + s * d_nb2;
+
+    if (kw == 4u) {
+        const vec4 wv = vec4(data_w[wb], data_w[wb + 1u], data_w[wb + 2u], data_w[wb + 3u]);
+        for (uint t = 0; t < n_tok; ++t) {
+            const float sum = dot(vec4(buf[t], buf[t + 1u], buf[t + 2u], buf[t + 3u]), wv);
+            data_d[db + t * d_nb1] = sum / (1.0f + exp(-sum));
+        }
+    } else {
+        for (uint t = 0; t < n_tok; ++t) {
+            float sum = 0.0f;
+            for (uint j = 0; j < kw; ++j) {
+                sum += buf[t + j] * data_w[wb + j];
+            }
+            data_d[db + t * d_nb1] = sum / (1.0f + exp(-sum));
+        }
+    }
+}
