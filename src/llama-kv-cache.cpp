@@ -273,11 +273,27 @@ llama_kv_cache::llama_kv_cache(
         }
     }
 
+    // Two-tier QSA KV cache: when LLAMA_QSA_KV_HOST=1, place the sparse-attended K/V cache (name_tag == "")
+    // in GPU-accessible pinned host RAM (GTT) while keeping the tiny Lightning Indexer cache ("idx_") in VRAM.
+    const bool qsa_kv_host =
+        offload &&
+        hparams.indexer_top_k > 0 &&
+        (name_tag == nullptr || name_tag[0] == '\0') &&
+        getenv("LLAMA_QSA_KV_HOST") != nullptr &&
+        atoi(getenv("LLAMA_QSA_KV_HOST")) != 0;
+    if (qsa_kv_host) {
+        setenv("GGML_VK_FORCE_HOST_ALLOC", "1", 1);
+    }
+
     // allocate the tensors and initialize the buffers to avoid NaNs in the padding
     for (auto & [buft, ctx] : ctx_map) {
         ggml_backend_buffer_t buf = ctxs_bufs.emplace(std::move(ctx), buft, "kv cache");
 
-        LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
+        LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB%s\n", __func__, ggml_backend_buffer_name(buf),
+                ggml_backend_buffer_get_size(buf)/1024.0/1024.0, qsa_kv_host ? " [two-tier host GTT]" : "");
+    }
+    if (qsa_kv_host) {
+        unsetenv("GGML_VK_FORCE_HOST_ALLOC");
     }
 
     {
