@@ -19,10 +19,13 @@ layout(push_constant) uniform parameter
     uint src_offset;
     uint dst_offset;
     float scale;
+    uint sign_rows;
+    uint sign_offset;
 };
 
 layout(binding = 0, std430) readonly buffer A { A_TYPE data_a[]; };
 layout(binding = 1, std430) writeonly buffer D { float data_d[]; };
+layout(binding = 2, std430) readonly buffer S { float data_s[]; };
 
 const uint EL_W = N / BLOCK_SIZE;
 
@@ -53,10 +56,15 @@ void main() {
 #endif
 
         float reg[EL_W];
+        const uint sign_base = sign_rows > 0u ? (sign_offset + (row % sign_rows) * N) : 0u;
 
         [[unroll]]
         for (uint i = 0; i < EL_W; ++i) {
-            reg[i] = row < n_rows ? float(data_a[src_offset + row_offset + i * BLOCK_SIZE + tid]) * scale : 0.0;
+            float v = row < n_rows ? float(data_a[src_offset + row_offset + i * BLOCK_SIZE + tid]) : 0.0;
+            if (sign_rows > 0u && row < n_rows) {
+                v *= data_s[sign_base + i * BLOCK_SIZE + tid];
+            }
+            reg[i] = v * scale;
         }
 
 #ifdef FWHT_SHMEM

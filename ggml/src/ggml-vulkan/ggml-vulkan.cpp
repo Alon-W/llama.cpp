@@ -4187,8 +4187,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             const bool wide = n > fwht_max_subgroup_n || n / sg > fwht_max_subgroup_el_w;
             if (use_subgroup && !wide) {
                 if (device->subgroup_size <= n) {
-                    ggml_vk_create_pipeline(device, device->pipeline_fwht_f32[idx], "fwht_f32", fwht_f32_len, fwht_f32_data, "main", 2, sizeof(vk_op_fwht_push_constants), {1, 1, 1}, { device->subgroup_size, n, fwht_rows }, 1, true, true, device->subgroup_size);
-                    ggml_vk_create_pipeline(device, device->pipeline_fwht_f16[idx], "fwht_f16", fwht_f16_len, fwht_f16_data, "main", 2, sizeof(vk_op_fwht_push_constants), {1, 1, 1}, { device->subgroup_size, n, fwht_rows }, 1, true, true, device->subgroup_size);
+                    ggml_vk_create_pipeline(device, device->pipeline_fwht_f32[idx], "fwht_f32", fwht_f32_len, fwht_f32_data, "main", 3, sizeof(vk_op_fwht_push_constants), {1, 1, 1}, { device->subgroup_size, n, fwht_rows }, 1, true, true, device->subgroup_size);
+                    ggml_vk_create_pipeline(device, device->pipeline_fwht_f16[idx], "fwht_f16", fwht_f16_len, fwht_f16_data, "main", 3, sizeof(vk_op_fwht_push_constants), {1, 1, 1}, { device->subgroup_size, n, fwht_rows }, 1, true, true, device->subgroup_size);
                     device->fwht_rows_per_wg[idx] = fwht_rows;
                 }
             } else {
@@ -4197,8 +4197,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 const uint32_t rows       = wide ? 1u : fwht_rows;
                 if ((uint64_t)rows * n * sizeof(float) <= device->properties.limits.maxComputeSharedMemorySize &&
                     block_size * rows <= device->properties.limits.maxComputeWorkGroupInvocations) {
-                    ggml_vk_create_pipeline(device, device->pipeline_fwht_f32[idx], "fwht_shmem_f32", fwht_shmem_f32_len, fwht_shmem_f32_data, "main", 2, sizeof(vk_op_fwht_push_constants), {1, 1, 1}, { block_size, n, rows }, 1);
-                    ggml_vk_create_pipeline(device, device->pipeline_fwht_f16[idx], "fwht_shmem_f16", fwht_shmem_f16_len, fwht_shmem_f16_data, "main", 2, sizeof(vk_op_fwht_push_constants), {1, 1, 1}, { block_size, n, rows }, 1);
+                    ggml_vk_create_pipeline(device, device->pipeline_fwht_f32[idx], "fwht_shmem_f32", fwht_shmem_f32_len, fwht_shmem_f32_data, "main", 3, sizeof(vk_op_fwht_push_constants), {1, 1, 1}, { block_size, n, rows }, 1);
+                    ggml_vk_create_pipeline(device, device->pipeline_fwht_f16[idx], "fwht_shmem_f16", fwht_shmem_f16_len, fwht_shmem_f16_data, "main", 3, sizeof(vk_op_fwht_push_constants), {1, 1, 1}, { block_size, n, rows }, 1);
                     device->fwht_rows_per_wg[idx] = rows;
                 }
             }
@@ -8225,31 +8225,35 @@ bool ggml_vk_can_use_fwht(const ggml_backend_vk_context * ctx, const ggml_tensor
     return true;
 }
 
-void ggml_vk_fwht(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src, ggml_tensor * dst) {
-    const int idx = ggml_vk_fwht_pipeline_idx(src->ne[0]);
+void ggml_vk_fwht(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src, ggml_tensor * dst, const ggml_tensor * signs, int64_t fwht_n) {
+    const int64_t n = fwht_n > 0 ? fwht_n : src->ne[0];
+    const int idx = ggml_vk_fwht_pipeline_idx(n);
     vk_pipeline pipeline = src->type == GGML_TYPE_F16 ? ctx->device->pipeline_fwht_f16[idx] : ctx->device->pipeline_fwht_f32[idx];
 
     const uint32_t rows_per_workgroup = ctx->device->fwht_rows_per_wg[idx];
     GGML_ASSERT(rows_per_workgroup > 0);
-    const uint32_t n_rows = (uint32_t)ggml_nrows(src);
+    const uint32_t n_rows = (uint32_t)(ggml_nelements(src) / n);
     const uint32_t max_workgroups_x = ctx->device->properties.limits.maxComputeWorkGroupCount[0];
 
     const uint32_t total_workgroups = CEIL_DIV(n_rows, rows_per_workgroup);
     const uint32_t workgroups_x = std::min(total_workgroups, max_workgroups_x);
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
 
-    const vk_subbuffer src_buf = ggml_vk_tensor_subbuffer(ctx, src, true);
-    const vk_subbuffer dst_buf = ggml_vk_tensor_subbuffer(ctx, dst, true);
+    const vk_subbuffer src_buf  = ggml_vk_tensor_subbuffer(ctx, src, true);
+    const vk_subbuffer dst_buf  = ggml_vk_tensor_subbuffer(ctx, dst, true);
+    const vk_subbuffer sign_buf = signs ? ggml_vk_tensor_subbuffer(ctx, signs, true) : src_buf;
 
     vk_op_fwht_push_constants pc = {
         n_rows,
         0,
         0,
-        1.0f / std::sqrt((float)src->ne[0]),
+        1.0f / std::sqrt((float)n),
+        signs ? (uint32_t)(signs->ne[0] / n) : 0u,
+        0,
     };
-    init_pushconst_tensor_offsets(ctx, pc, src, nullptr, nullptr, nullptr, dst);
+    init_pushconst_tensor_offsets(ctx, pc, src, signs, nullptr, nullptr, dst);
 
-    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { src_buf, dst_buf }, pc, { workgroups_x, 1, 1 });
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { src_buf, dst_buf, sign_buf }, pc, { workgroups_x, 1, 1 });
 }
 
 static uint32_t ggml_vk_nb_elem(const ggml_tensor * t, int i) {
@@ -14245,6 +14249,8 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
     case GGML_OP_MUL:
         if (ctx->fused_l2_clip) {
             ggml_vk_l2_clip(ctx, compute_ctx, src0, src1, cgraph->nodes[node_idx + 4], cgraph->nodes[node_idx + 5], cgraph->nodes[node_idx + 7], cgraph->nodes[node_idx + 8]);
+        } else if (ctx->fused_mul_fwht) {
+            ggml_vk_fwht(ctx, compute_ctx, src0, cgraph->nodes[node_idx + 2], src1, cgraph->nodes[node_idx + 1]->ne[0]);
         } else if (ctx->num_additional_fused_ops) {
             ggml_vk_snake_dispatch_fused(ctx, compute_ctx, cgraph, node_idx);
         } else {
@@ -15679,6 +15685,32 @@ static bool ggml_vk_can_fuse_mul_l2_clip(const struct ggml_cgraph * cgraph, int 
            x->ne[1] <= 65535 && x->ne[2] <= 65535 && x->ne[3] <= 65535;
 }
 
+static bool ggml_vk_can_fuse_mul_fwht(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int i) {
+    const ggml_tensor * mul = cgraph->nodes[i];
+    const ggml_tensor * rsh = cgraph->nodes[i + 1];
+    const ggml_tensor * mm  = cgraph->nodes[i + 2];
+    if (rsh->src[0] != mul || mm->src[1] != rsh) {
+        return false;
+    }
+    const ggml_tensor * x = mul->src[0];
+    const ggml_tensor * s = mul->src[1];
+    if (!x || !s || (x->type != GGML_TYPE_F32 && x->type != GGML_TYPE_F16) || s->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (!ggml_is_contiguous(x) || !ggml_is_contiguous(s) || s->ne[0] != x->ne[0] || s->ne[1] != 1 || s->ne[2] != 1 || s->ne[3] != 1) {
+        return false;
+    }
+    const int64_t n = rsh->ne[0];
+    if (n <= 0 || (s->ne[0] % n) != 0 || ggml_nelements(x) != ggml_nelements(rsh)) {
+        return false;
+    }
+    if (ggml_get_op_params_i32(mm, 1) != GGML_HINT_SRC0_IS_HADAMARD || mm->type != GGML_TYPE_F32 || !ggml_is_contiguous(mm)) {
+        return false;
+    }
+    const int idx = ggml_vk_fwht_pipeline_idx(n);
+    return idx >= 0 && (x->type == GGML_TYPE_F16 ? ctx->device->pipeline_fwht_f16[idx] : ctx->device->pipeline_fwht_f32[idx]) != nullptr;
+}
+
 static bool ggml_vk_can_fuse_hc_post_gate(const struct ggml_cgraph * cgraph, int node_idx) {
     const ggml_tensor * scale_in  = cgraph->nodes[node_idx];
     const ggml_tensor * sigmoid   = cgraph->nodes[node_idx + 1];
@@ -16563,6 +16595,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->fused_hc_post_gate = false;
         ctx->fused_l2_clip = false;
         ctx->fused_ablate = false;
+        ctx->fused_mul_fwht = false;
         ctx->fused_conv_step_on = false;
         ctx->fused_inkling_ew = -1;
         ctx->fused_skip_overlap_check = false;
@@ -16592,6 +16625,14 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 op_srcs_fused_elementwise[0] = true;
                 op_srcs_fused_elementwise[1] = false;
                 op_srcs_fused_elementwise[2] = true;
+            } else if (ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_MUL_MAT }, { i + 2 }) &&
+                       ggml_vk_can_fuse_mul_fwht(ctx, cgraph, i)) {
+                ctx->num_additional_fused_ops = 2;
+                ctx->fused_mul_fwht = true;
+                fusion_string = "MUL_FWHT";
+                op_srcs_fused_elementwise[0] = true;
+                op_srcs_fused_elementwise[1] = false;
+                op_srcs_fused_elementwise[2] = false;
             } else if (ggml_vk_can_fuse(ctx, cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_ADD })) {
                 ctx->num_additional_fused_ops = 2;
                 fusion_string = "MUL_MAT_ADD_ADD";
@@ -16880,6 +16921,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_hc_post_gate = false;
                 ctx->fused_l2_clip = false;
                 ctx->fused_ablate = false;
+                ctx->fused_mul_fwht = false;
                 ctx->fused_conv_step_on = false;
                 ctx->fused_inkling_ew = -1;
                 ctx->fused_skip_overlap_check = false;

@@ -1448,6 +1448,7 @@ struct ggml_backend_vk_context {
     bool fused_hc_post_gate {};
     bool fused_l2_clip {};
     bool fused_ablate {};
+    bool fused_mul_fwht {};
     // CONCAT, CPY, SSM_CONV, ADD, SCALE decode step (inkling2 convolve): positions of CPY, SSM_CONV, ADD, SCALE relative to the CONCAT
     int fused_conv_step[4] {};
     bool fused_conv_step_on {};
