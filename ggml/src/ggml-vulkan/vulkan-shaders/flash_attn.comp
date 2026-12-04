@@ -224,7 +224,9 @@ void main() {
                         bool kv_active = fa_kv_index(j * Bc + c, kcol);
                         if (kv_active && (!nem1_bounds_check || i * Br + r < p.nem1) && (!gqa_multi || r < N)) {
                             FLOAT_TYPE m;
-                            if (REL_POS) {
+                            if ((p.mask_n_head_log2 & SPARSE_DIRECT_BIT) != 0u) {
+                                m = FLOAT_TYPE(0);
+                            } else if (REL_POS) {
                                 const uint32_t t = i * Br + r;
                                 const uint32_t n_rel = floatBitsToUint(p.m0);
                                 float b = data_rt[uint32_t(data_rr[t * m_stride + kcol]) + (iq2 + t * p.neq2) * n_rel];

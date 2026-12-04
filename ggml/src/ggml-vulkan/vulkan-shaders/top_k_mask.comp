@@ -42,6 +42,10 @@ layout(binding = 4, std430) readonly buffer E { int data_e[]; };
 // coherent: the fill and the copy of a cell can come from different invocations
 layout(binding = 5, std430) coherent writeonly buffer D { MASK_TYPE data_d[]; };
 
+#ifdef DIRECT_IDX
+shared uint s_picks[512];
+#endif
+
 void keep(const int c, const uint m_row, const uint d_row) {
     if (c >= 0 && uint(c) < n_kv) {
         data_d[d_row + uint(c)] = data_m[m_row + uint(c)];
@@ -64,6 +68,100 @@ void main() {
     const uint m_row = m_offset + (i1 % m1)*nbm1 + (i2 % m2)*nbm2 + (i3 % m3)*nbm3;
     const uint d_row = d_offset + i1*nbd1 + i2*nbd2 + i3*nbd3;
 
+#ifdef DIRECT_IDX
+    // Direct sparse index mode: emit compacted [n_sel, ...] int32 cell indices (-1 for dead/OOB).
+    // pc.ninf carries the KV length n_kv_limit; pc.n_kv is n_sel (= n_top * max(n_blk, 1) + n_extra).
+    const uint n_kv_limit = ninf;
+    const uint blk_stride = max(n_blk, 1u);
+
+    if (n_top <= 512u && BLOCK_SIZE == 256u) {
+        // Load up to 512 picks into LDS, sort ascending so downstream KV gathers are sequential
+        // (huge PCIe / Infinity Cache locality win) and dead picks pack cleanly at the end.
+        for (uint i = tid; i < 512u; i += 256u) {
+            uint val = 0xFFFFFFFFu;
+            if (i < n_top) {
+                const int p = data_k[k_offset + row*n_top + i];
+                const bool live = (p >= 0 && uint(p) < n_pick) &&
+                                  (has_score == 0 || is_live(data_s[s_offset + row*n_pick + uint(p)]));
+                if (live) {
+                    val = uint(p);
+                }
+            }
+            s_picks[i] = val;
+        }
+        barrier();
+
+        for (uint k = 2u; k <= 512u; k <<= 1u) {
+            for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+                const uint j_mask = j - 1u;
+                const uint i0  = ((tid & ~j_mask) << 1u) | (tid & j_mask);
+                const uint i1  = i0 + j;
+                const uint a   = s_picks[i0];
+                const uint b   = s_picks[i1];
+                const bool asc = (i0 & k) == 0u;
+                if (asc ? (a > b) : (a < b)) {
+                    s_picks[i0] = b;
+                    s_picks[i1] = a;
+                }
+                barrier();
+            }
+        }
+
+        for (uint i = tid; i < n_top + n_extra; i += 256u) {
+            if (i >= n_top) {
+                const uint out_idx = n_top * blk_stride + (i - n_top);
+                if (out_idx < n_kv) {
+                    const int c = data_e[e_offset + row*n_extra + (i - n_top)];
+                    data_d[d_row + out_idx] = (c >= 0 && uint(c) < n_kv_limit) ? c : -1;
+                }
+                continue;
+            }
+            const uint p = s_picks[i];
+            const bool live = (p != 0xFFFFFFFFu);
+            if (n_blk == 0u) {
+                if (i < n_kv) {
+                    data_d[d_row + i] = (live && p < n_kv_limit) ? int(p) : -1;
+                }
+            } else {
+                for (uint bk = 0u; bk < n_blk; ++bk) {
+                    const uint out_idx = i * n_blk + bk;
+                    if (out_idx < n_kv) {
+                        const int c = live ? data_b[b_offset + p*n_blk + bk] : -1;
+                        data_d[d_row + out_idx] = (c >= 0 && uint(c) < n_kv_limit) ? c : -1;
+                    }
+                }
+            }
+        }
+    } else {
+        for (uint i = tid; i < n_top + n_extra; i += BLOCK_SIZE) {
+            if (i >= n_top) {
+                const uint out_idx = n_top * blk_stride + (i - n_top);
+                if (out_idx < n_kv) {
+                    const int c = data_e[e_offset + row*n_extra + (i - n_top)];
+                    data_d[d_row + out_idx] = (c >= 0 && uint(c) < n_kv_limit) ? c : -1;
+                }
+                continue;
+            }
+
+            const int p = data_k[k_offset + row*n_top + i];
+            const bool live = (p >= 0 && uint(p) < n_pick) &&
+                              (has_score == 0 || is_live(data_s[s_offset + row*n_pick + uint(p)]));
+            if (n_blk == 0) {
+                if (i < n_kv) {
+                    data_d[d_row + i] = (live && uint(p) < n_kv_limit) ? p : -1;
+                }
+            } else {
+                for (uint k = 0; k < n_blk; ++k) {
+                    const uint out_idx = i * n_blk + k;
+                    if (out_idx < n_kv) {
+                        const int c = live ? data_b[b_offset + uint(p)*n_blk + k] : -1;
+                        data_d[d_row + out_idx] = (c >= 0 && uint(c) < n_kv_limit) ? c : -1;
+                    }
+                }
+            }
+        }
+    }
+#else
     for (uint i = tid; i < n_kv; i += BLOCK_SIZE) {
         data_d[d_row + i] = MASK_TYPE(ninf);
     }
@@ -92,4 +190,5 @@ void main() {
             keep(data_b[b_offset + uint(p)*n_blk + k], m_row, d_row);
         }
     }
+#endif
 }
