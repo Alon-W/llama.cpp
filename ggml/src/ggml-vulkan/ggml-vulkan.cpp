@@ -7663,6 +7663,37 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     }
 }
 
+static uint32_t ggml_vk_mmvq_k_per_iter(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_Q2_0:
+        case GGML_TYPE_IQ1_S:
+        case GGML_TYPE_IQ1_M:
+        case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ2_XS:
+        case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ3_S:
+            return 32;
+        case GGML_TYPE_Q2_K:
+        case GGML_TYPE_Q3_K:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q6_K:
+            return 16;
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1:
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_MXFP4:
+            return 8;
+        default:
+            return 0;
+    }
+}
+
 static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_t n, uint32_t k, ggml_type src0_type) {
     if (device->mmvq_mode == 1) {
         return true;
@@ -7938,7 +7969,15 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
     uint32_t groups_x = ne01;
     uint32_t groups_z = 1;
 
-    if (ne01 > max_groups_x) {
+    const uint32_t mmvq_kpi = quantize_y ? ggml_vk_mmvq_k_per_iter(src0->type) : 0;
+    if (mmvq_kpi > 0 && ctx->device->subgroup_size == 32 && ctx->device->subgroup_arithmetic &&
+        dmmv == ctx->device->pipeline_dequant_mul_mat_vec_q8_1_f32[DMMV_WG_SIZE_SUBGROUP][src0->type][ne11 - 1] &&
+        ne00 <= mmvq_kpi * 16u) {
+        const uint32_t r = dmmv->wg_denoms[0];
+        groups_x = CEIL_DIV((uint32_t)ne01, 2u * r) * r;
+    }
+
+    if (groups_x > max_groups_x) {
         groups_z = 64;
         groups_x = CEIL_DIV(groups_x, groups_z);
     }
@@ -9426,7 +9465,15 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
     uint32_t groups_x = ne01;
     uint32_t groups_z = 1;
 
-    if (ne01 > max_groups_x) {
+    const uint32_t mmvq_kpi = quantize_y ? ggml_vk_mmvq_k_per_iter(src0->type) : 0;
+    if (mmvq_kpi > 0 && ctx->device->subgroup_size == 32 && ctx->device->subgroup_arithmetic &&
+        dmmv == ctx->device->pipeline_dequant_mul_mat_vec_id_q8_1_f32[DMMV_WG_SIZE_SUBGROUP][src0->type] &&
+        ne00 <= mmvq_kpi * 16u) {
+        const uint32_t r = dmmv->wg_denoms[0];
+        groups_x = CEIL_DIV((uint32_t)ne01, 2u * r) * r;
+    }
+
+    if (groups_x > max_groups_x) {
         groups_z = 64;
         groups_x = CEIL_DIV(groups_x, groups_z);
     }

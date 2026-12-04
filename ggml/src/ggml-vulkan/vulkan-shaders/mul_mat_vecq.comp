@@ -2,6 +2,9 @@
 
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
 #extension GL_EXT_integer_dot_product : require
+#ifdef USE_SUBGROUP_ADD_NO_SHMEM
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
 
 #define MMQ
 #define NEEDS_IQ1S_GRID_GPU
@@ -201,18 +204,103 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
     reduce_result(temp, d_offset, first_row, num_rows, tid);
 }
 
-void main() {
+#ifdef USE_SUBGROUP_ADD_NO_SHMEM
+void compute_outputs_half_wave(const uint32_t first_row, const uint32_t lane) {
+    get_offsets(a_offset, b_offset, d_offset);
+    a_offset *= QUANT_K / QUANT_K_Q8_1;
+    b_offset /= QUANT_K_Q8_1;
+
+    FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+            temp[j][n] = FLOAT_TYPE(0.0f);
+        }
+    }
+
+    const uint num_rows = (first_row < p.stride_d) ? min(NUM_ROWS, p.stride_d - first_row) : 0u;
+    const uint col = lane * K_PER_ITER;
+    const uint b_qs_idx = lane % (32 / K_PER_ITER);
+
+    if (col < p.ncols) {
+        if (num_rows == NUM_ROWS) {
+            iter(temp, first_row, NUM_ROWS, col, b_qs_idx);
+        } else if (num_rows > 0) {
+            iter(temp, first_row, num_rows, col, b_qs_idx);
+        }
+    }
+
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+            FLOAT_TYPE v = temp[j][n];
+            v += subgroupShuffleXor(v, 1);
+            v += subgroupShuffleXor(v, 2);
+            v += subgroupShuffleXor(v, 4);
+            v += subgroupShuffleXor(v, 8);
+            temp[j][n] = v;
+        }
+    }
+
+    if (lane == 0 && num_rows > 0) {
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            for (uint n = 0; n < num_rows; ++n) {
 #ifdef MUL_MAT_ID
-    const uint first_row = NUM_ROWS * (p.expert_i1 == 0xFFFFFFFFu ? gl_WorkGroupID.x : (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z));
+                if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
+                    temp[j][n] += FLOAT_TYPE(data_fuse0[expert_id*p.stride_d + first_row + n]);
+                }
+                if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE0) != 0) {
+                    const uint expert_i0 = gl_GlobalInvocationID.y;
+                    temp[j][n] *= FLOAT_TYPE(data_fuse0[expert_i0]);
+                }
+                if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE1) != 0) {
+                    const uint expert_i0 = gl_GlobalInvocationID.y;
+                    temp[j][n] *= FLOAT_TYPE(data_fuse1[expert_i0]);
+                }
+                if (expert_skip) {
+                    temp[j][n] = FLOAT_TYPE(0);
+                }
 #else
-    const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
+                if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
+                    temp[j][n] += FLOAT_TYPE(data_fuse0[j*p.batch_stride_d + d_offset + first_row + n]);
+                }
+                if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS1) != 0) {
+                    temp[j][n] += FLOAT_TYPE(data_fuse1[j*p.batch_stride_d + d_offset + first_row + n]);
+                }
+#endif
+                data_d[j*p.batch_stride_d + d_offset + first_row + n] = D_TYPE(temp[j][n]);
+            }
+        }
+    }
+}
 #endif
 
+void main() {
 #ifdef IQ_SMASK_INIT
     init_iq_smask(); // barrier comes from init_iq_shmem below
 #endif
 #ifdef NEEDS_INIT_IQ_SHMEM
     init_iq_shmem(gl_WorkGroupSize);
+#endif
+
+#ifdef USE_SUBGROUP_ADD_NO_SHMEM
+    if (BLOCK_SIZE == 32 && p.ncols <= K_PER_ITER * 16) {
+        const uint wg_idx =
+#ifdef MUL_MAT_ID
+            (p.expert_i1 == 0xFFFFFFFFu ? gl_WorkGroupID.x : (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z));
+#else
+            (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
+#endif
+        const uint half_id = gl_LocalInvocationID.x >> 4;
+        const uint lane    = gl_LocalInvocationID.x & 15u;
+        const uint first_row = NUM_ROWS * (wg_idx * 2u + half_id);
+        compute_outputs_half_wave(first_row, lane);
+        return;
+    }
+#endif
+
+#ifdef MUL_MAT_ID
+    const uint first_row = NUM_ROWS * (p.expert_i1 == 0xFFFFFFFFu ? gl_WorkGroupID.x : (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z));
+#else
+    const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
 #endif
 
     // do NUM_ROWS at a time, unless there aren't enough remaining rows
