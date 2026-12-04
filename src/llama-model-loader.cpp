@@ -548,7 +548,7 @@ llama_model_loader::llama_model_loader(
         bool load_mtp,
         const llama_model_kv_override * param_overrides_p,
         const llama_model_tensor_buft_override * param_tensor_buft_overrides_p)
-        : metadata(meta), set_tensor_data(set_tensor_data), set_tensor_data_ud(set_tensor_data_ud) {
+        : model_fname(fname), metadata(meta), set_tensor_data(set_tensor_data), set_tensor_data_ud(set_tensor_data_ud) {
     int trace = 0;
     if (getenv("LLAMA_TRACE")) {
         trace = atoi(getenv("LLAMA_TRACE"));
@@ -1214,9 +1214,45 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
     // set below, before buft_for_tensor() runs
     bool is_lazy = false;
+    bool is_host_gtt = false;
+    {
+        static const char * gtt_env = std::getenv("LLAMA_GTT_TENSOR_REGEX");
+        if (gtt_env && gtt_env[0] != '\0') {
+            // Supports plain "<regex>" or semicolon-separated "<fname_substr>=<regex>;..."
+            static const auto gtt_rules = []() {
+                std::vector<std::pair<std::string, std::regex>> rules;
+                std::string s(gtt_env);
+                size_t pos = 0;
+                while (pos < s.size()) {
+                    size_t end = s.find(';', pos);
+                    if (end == std::string::npos) {
+                        end = s.size();
+                    }
+                    std::string item = s.substr(pos, end - pos);
+                    size_t eq = item.find('=');
+                    if (eq != std::string::npos) {
+                        rules.emplace_back(item.substr(0, eq), std::regex(item.substr(eq + 1)));
+                    } else if (!item.empty()) {
+                        rules.emplace_back(std::string(), std::regex(item));
+                    }
+                    pos = end + 1;
+                }
+                return rules;
+            }();
+            const std::string tname = tn.str();
+            for (const auto & rule : gtt_rules) {
+                if ((rule.first.empty() || model_fname.find(rule.first) != std::string::npos) &&
+                    std::regex_search(tname, rule.second)) {
+                    is_host_gtt = true;
+                    break;
+                }
+            }
+        }
+    }
 
     auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
-        const ctx_key key { buft, is_lazy };
+        const bool use_gtt = is_host_gtt && !is_lazy && !ggml_backend_buft_is_host(buft);
+        const ctx_key key { buft, is_lazy, use_gtt };
 
         auto it = ctx_map.find(key);
         if (it == ctx_map.end()) {

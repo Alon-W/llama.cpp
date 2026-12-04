@@ -2168,7 +2168,17 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                     t->buffer = buf; // set dummy buffer for weights so that the backend scheduler won't try to allocate them
                 }
             } else {
+                if (ctx_key.host_gtt) {
+                    setenv("GGML_VK_FORCE_HOST_ALLOC", "1", 1);
+                }
                 buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft); // real buffer
+                if (ctx_key.host_gtt) {
+                    unsetenv("GGML_VK_FORCE_HOST_ALLOC");
+                    if (buf != nullptr) {
+                        LLAMA_LOG_INFO("%s: %10s model buffer size = %8.2f MiB [host GTT]\n", __func__,
+                                ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
+                    }
+                }
             }
             if (buf == nullptr) {
                 throw std::runtime_error(format("unable to allocate %s buffer", ggml_backend_buft_name(buft)));
