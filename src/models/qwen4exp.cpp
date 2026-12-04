@@ -673,7 +673,47 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur, model.output_s);
+    ggml_tensor * head_w = model.output;
+    ggml_tensor * head_s = model.output_s;
+    const int64_t topk = [&]() -> int64_t {
+        const char * e = getenv("LLAMA_MTP_HEAD_TOPK");
+        if (!e || !*e) { return 0; }
+        std::string s(e);
+        if (s.find('=') != std::string::npos) {
+            size_t pos = 0;
+            while (pos < s.size()) {
+                size_t next = s.find(',', pos);
+                std::string tok = s.substr(pos, next == std::string::npos ? std::string::npos : next - pos);
+                size_t eq = tok.find('=');
+                if (eq != std::string::npos) {
+                    std::string pat = tok.substr(0, eq);
+                    if (pat.empty() || model.name.find(pat) != std::string::npos) {
+                        return atoll(tok.c_str() + eq + 1);
+                    }
+                }
+                if (next == std::string::npos) { break; }
+                pos = next + 1;
+            }
+            return 0;
+        }
+        const char * m = getenv("LLAMA_MTP_HEAD_TOPK_MATCH");
+        if (m && model.name.find(m) == std::string::npos) { return 0; }
+        return atoll(e);
+    }();
+    if (topk > 0 && topk < head_w->ne[1] && loras->empty()) {
+        const int64_t n_vocab_h = head_w->ne[1];
+        ggml_tensor * cur_mm = build_hadamard_input(head_w, cur);
+        ggml_tensor * w_k = ggml_view_2d(ctx0, head_w, head_w->ne[0], topk, head_w->nb[1], 0);
+        cur = ggml_mul_mat(ctx0, w_k, cur_mm);
+        if (head_s) {
+            cur = ggml_mul(ctx0, cur, ggml_view_1d(ctx0, head_s, topk, 0));
+        }
+        cur = ggml_scale_bias(ctx0, cur, 1.0f, 1e4f);
+        cur = ggml_pad(ctx0, cur, n_vocab_h - topk, 0, 0, 0);
+        cur = ggml_scale_bias(ctx0, cur, 1.0f, -1e4f);
+    } else {
+        cur = build_lora_mm(head_w, cur, head_s);
+    }
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }
