@@ -35,19 +35,16 @@ FLOAT_TYPEV2 get_dm(uint ib) {
 
 // Each iqs value maps to a 32-bit integer
 #if defined(DATA_A_Q2_0)
-uint unpack_q2_0(uint bits) {
-    // Move bit pairs [1:0], [3:2], [5:4], [7:6] to [1:0], [9:8], [17:16], [25:24].
-    bits &= 0xffu;
-    bits = (bits | (bits << 12u)) & 0x000f000fu;
-    return (bits | (bits << 6u)) & 0x03030303u;
-}
-
+// Transpose-matched 2-bit unpack: byte b of bits holds (q_{4b+0..3}); shifting by 2k & 0x03030303
+// packs (q_{0+k}, q_{4+k}, q_{8+k}, q_{12+k}) into 4 bytes to dot with 4x4-byte-transposed B.
 i32vec4 repack4(uint ib, uint iqs) {
     const uint qs_idx = (ib & 1u) * 4u + iqs * 2u;
     const uint bits = pack32(u16vec2(data_a_packed16[ib / 2].qs[qs_idx],
                                      data_a_packed16[ib / 2].qs[qs_idx + 1]));
-    return i32vec4(unpack_q2_0(bits), unpack_q2_0(bits >> 8u),
-                   unpack_q2_0(bits >> 16u), unpack_q2_0(bits >> 24u));
+    return i32vec4( bits        & 0x03030303u,
+                   (bits >> 2u) & 0x03030303u,
+                   (bits >> 4u) & 0x03030303u,
+                   (bits >> 6u) & 0x03030303u);
 }
 
 FLOAT_TYPE mul_q8_1(const int32_t q_sum, const float da, const vec2 dsb, const int32_t sum_divisor) {

@@ -34,6 +34,20 @@ vec2 cache_b_ds_cols[NUM_COLS];
 
 #include "mul_mat_vecq_funcs.glsl"
 
+#if defined(DATA_A_Q2_0)
+void transpose4x4_bytes(inout int32_t a, inout int32_t b, inout int32_t c, inout int32_t d) {
+    const uint x0 = uint(a), x1 = uint(b), x2 = uint(c), x3 = uint(d);
+    const uint t0 = (x0 & 0x00ff00ffu) | ((x1 & 0x00ff00ffu) << 8u);
+    const uint t1 = ((x0 >> 8u) & 0x00ff00ffu) | (x1 & 0xff00ff00u);
+    const uint t2 = (x2 & 0x00ff00ffu) | ((x3 & 0x00ff00ffu) << 8u);
+    const uint t3 = ((x2 >> 8u) & 0x00ff00ffu) | (x3 & 0xff00ff00u);
+    a = int32_t((t0 & 0x0000ffffu) | (t2 << 16u));
+    b = int32_t((t1 & 0x0000ffffu) | (t3 << 16u));
+    c = int32_t((t0 >> 16u) | (t2 & 0xffff0000u));
+    d = int32_t((t1 >> 16u) | (t3 & 0xffff0000u));
+}
+#endif
+
 void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const uint num_rows, const uint col, const uint b_qs_idx) {
 #if defined(HAS_MMVQ_COLS)
     if (NUM_COLS > 1 && NUM_COLS <= 4) {
@@ -64,6 +78,10 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
             cache_b_qs_cols[j][5] = data_b[b_block_idx_outer].qs[b_block_idx_inner * 8 + 5];
             cache_b_qs_cols[j][6] = data_b[b_block_idx_outer].qs[b_block_idx_inner * 8 + 6];
             cache_b_qs_cols[j][7] = data_b[b_block_idx_outer].qs[b_block_idx_inner * 8 + 7];
+#if defined(DATA_A_Q2_0)
+            transpose4x4_bytes(cache_b_qs_cols[j][0], cache_b_qs_cols[j][1], cache_b_qs_cols[j][2], cache_b_qs_cols[j][3]);
+            transpose4x4_bytes(cache_b_qs_cols[j][4], cache_b_qs_cols[j][5], cache_b_qs_cols[j][6], cache_b_qs_cols[j][7]);
+#endif
 #endif
         }
 
@@ -106,6 +124,10 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
         cache_b_qs[5] = data_b[b_block_idx_outer].qs[b_block_idx_inner * 8 + 5];
         cache_b_qs[6] = data_b[b_block_idx_outer].qs[b_block_idx_inner * 8 + 6];
         cache_b_qs[7] = data_b[b_block_idx_outer].qs[b_block_idx_inner * 8 + 7];
+#if defined(DATA_A_Q2_0)
+        transpose4x4_bytes(cache_b_qs[0], cache_b_qs[1], cache_b_qs[2], cache_b_qs[3]);
+        transpose4x4_bytes(cache_b_qs[4], cache_b_qs[5], cache_b_qs[6], cache_b_qs[7]);
+#endif
 #else
 #error unimplemented
 #endif
