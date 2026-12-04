@@ -77,7 +77,7 @@ struct block_a_cache {
     int32_t qs[8];
     FLOAT_TYPE d;
 };
-#elif defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S) || defined(DATA_A_IQ1_S) || defined(DATA_A_NVFP4)
+#elif defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S) || defined(DATA_A_IQ1_S) || defined(DATA_A_IQ1_M) || defined(DATA_A_NVFP4)
 // one scale per 16 values (IQ2_XS/IQ2_S/NVFP4) or (dl, dl*(delta-1)) (IQ1_S)
 #define QUANT_R_MMQ 2
 struct block_a_cache {

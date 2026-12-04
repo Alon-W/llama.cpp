@@ -903,6 +903,56 @@ ACC_TYPE mmq_dot_product(const uint ib_a) {
 }
 #endif
 
+#if defined(DATA_A_IQ1_M)
+// Exact integer scaling by 8: 8*(grid - 1 +/- 0.125) = 8*grid + (-9 or -7) in [-9..+9], with d scaled by 0.125.
+// Eliminates the y_sum term and matches the two-scale-per-32-block layout of IQ2_XS/IQ2_S.
+void block_a_to_shmem(const uint buf_ib, const uint ib, const uint iqs, const bool is_in_bounds) {
+    if (is_in_bounds) {
+        const uint ib_k = ib / 8;
+        const uint ib32 = ib % 8;
+        const uint qs = uint(data_a[ib_k].qs[4 * ib32 + iqs]);
+        const uint qh = uint(data_a[ib_k].qh[2 * ib32 + (iqs >> 1)]) >> (4 * (iqs & 1));
+        const uint grid = iq1s_grid_gpu[qs | ((qh & 7) << 8)];
+        const uint g0 = (grid >> 0) & 0x0F0F0F0Fu;
+        const uint g1 = (grid >> 4) & 0x0F0F0F0Fu;
+        const int8_t bias = ((qh & 8) != 0) ? int8_t(-9) : int8_t(-7);
+        buf_a[buf_ib].qs[2 * iqs    ] = pack32(i8vec4(unpack8(g0 << 3)) + i8vec4(bias));
+        buf_a[buf_ib].qs[2 * iqs + 1] = pack32(i8vec4(unpack8(g1 << 3)) + i8vec4(bias));
+        if (iqs == 0) {
+            const uint16_t[4] scales = data_a[ib_k].scales;
+            const u16vec4 s = u16vec4(scales[0], scales[1], scales[2], scales[3]) >> 12;
+            const float d = float(unpackHalf2x16(s.x | (s.y << 4) | (s.z << 8) | (s.w << 12)).x) * 0.125f;
+            const uint sc = uint(data_a[ib_k].scales[ib32 / 2]);
+            const float dl0 = d * float(2 * bitfieldExtract(sc, 3 * int((2 * ib32    ) & 3), 3) + 1);
+            const float dl1 = d * float(2 * bitfieldExtract(sc, 3 * int((2 * ib32 + 1) & 3), 3) + 1);
+            buf_a[buf_ib].d = FLOAT_TYPEV2(dl0, dl1);
+        }
+    } else {
+        buf_a[buf_ib].qs[2 * iqs    ] = 0;
+        buf_a[buf_ib].qs[2 * iqs + 1] = 0;
+        if (iqs == 0) {
+            buf_a[buf_ib].d = FLOAT_TYPEV2(0.0f);
+        }
+    }
+}
+
+void block_a_to_registers(const uint reg_ib, const uint buf_ib) {
+    cache_a[reg_ib].d = buf_a[buf_ib].d;
+    [[unroll]] for (uint iqs = 0; iqs < 8; iqs++) {
+        cache_a[reg_ib].qs[iqs] = buf_a[buf_ib].qs[iqs];
+    }
+}
+
+ACC_TYPE mmq_dot_product(const uint ib_a) {
+    int32_t q_sum0 = 0, q_sum1 = 0;
+    [[unroll]] for (uint iqs = 0; iqs < 4; iqs++) {
+        q_sum0 += dotPacked4x8EXT(cache_a[ib_a].qs[iqs],     cache_b.qs[iqs]);
+        q_sum1 += dotPacked4x8EXT(cache_a[ib_a].qs[iqs + 4], cache_b.qs[iqs + 4]);
+    }
+    return ACC_TYPE(float(cache_b.ds.x) * (float(cache_a[ib_a].d.x) * float(q_sum0) + float(cache_a[ib_a].d.y) * float(q_sum1)));
+}
+#endif
+
 #if defined(DATA_A_NVFP4)
 void block_a_to_shmem(const uint buf_ib, const uint ib, const uint iqs, const bool is_in_bounds) {
     if (is_in_bounds) {
