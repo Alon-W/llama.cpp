@@ -10,11 +10,31 @@
 - **Per-Model GPU-Accessible GTT Expert Offload (`LLAMA_GTT_TENSOR_REGEX`):** Allocates selected MoE expert layers directly in GPU-accessible pinned host RAM (`GTT`, zero CPU graph splits), enabling higher-accuracy quants like **`UD-IQ2_M` (`15.09 GB`, `-0.260` PPL vs `UD-IQ1_M`)** on 12 GB VRAM at **`55.7–58.1 tok/s` decode / `791.5 tok/s` `pp13k`** (with Shard 2 Engram symlinked at `0 GB` extra disk).
 - **Qwen4 Kernel & MTP Optimizations:** `DATA_A_IQ1_M` integer-dot `mul_mmq` (`2.9×` faster `IQ1_M MUL_MAT_ID`), `HC_POST_GATE_SIG` (`SIGMOID -> SCALE -> DSV4_HC_POST`, `80/80` hits) and `SCALE_SILU` fusions, half-wave MMVQ packing, and `LLAMA_MTP_HEAD_TOPK` wired into `qwen4exp::graph_mtp`.
 
-### 2. RDNA2 Vulkan Kernels, GDN Replay & Speculative Decoding (All Models)
-- **GDN Recurrent Fusions & Direct State Replay (`LLAMA_GDN_IDS=1`):** Direct cache-indexed `GATED_DELTA_NET` (`ggml_gated_delta_net_ext_ids`), `PACKED_ROWS` (`+28%` GDN decode), plus fused `CONV_REPLAY_SILU`, `GDN_STATE_STORE`, `RMS_NORM_SCALE`, `MULTI_CPY4`, and `MUL_FWHT`.
-- **RDNA2 Integer-Dot MMQ & MMVQ Tuning:** `QUANT_R_MMQ=2` + SWAR unpack for `Q2_0`/`Q5_K`/`Q6_K`/`Q8_0`/`IQ2_*`, scalar `IQ1_S`/`IQ1_M`/`IQ4_NL`/`NVFP4` MMQ & MMQ_ID shaders, `64×128` (`BS=256`, `WARP=32`) large integer MMQ tile, column-shared `NUM_COLS=2..4` MMVQ, and `Q4_0`/`Q6_K`/`Q2_0` RDNA2 rows/WG tuning.
-- **RDNA2 Flash Attention Tuning:** `FA_SCALAR` tight `Br` (`row_split=1`) decode, multi-token GQA batching (`GQA_MULTI_TOK_BIT`), contiguous-block `Q4_0` V-dequant (`+23.9%` FA decode), `shmem_staging` quantized D=128 prefill (`+47.5%` @ 32K), and chunked 64 MiB `f16` dequant for D>=256 >32K.
-- **Speculative Decoding & Server:** Per-model `LLAMA_MTP_HEAD_TOPK` and `LLAMA_DFLASH_HEAD_TOPK` vocab pruning, Inkling 2 `DSpark` / `CONV_STEP` / `LOOP_GATE` / `L2_CLIP` / large-WG `ARGMAX` fusions, and `--slot-persist` prompt cache persistence across restarts and router swaps.
+### 2. GDN Replay, Graph Fusions & Speculative Decoding (Qwen3.5-9B / Qwen3.8-27B / Ternary Bonsai 2.5 27B)
+- **GDN State Replay & Direct Cache Indexing (`6971f5e01`, `0acbc73b1`, `LLAMA_GDN_IDS=1`):** Cherry-picked GDN replay (`#31669`) and added `ggml_gated_delta_net_ext_ids` (CPU + Vulkan) to read state and pending inputs directly from recurrent caches; enabled `PACKED_ROWS` for RDNA2 (`8bed3c52b`, `+28%` GDN decode, `+12%` prefill).
+- **GDN / Hadamard Kernel Fusions (`hc37`):**
+  - `CONV_REPLAY_SILU` (`73b2150fb`): collapses 5-op GDN conv replay (`GET_ROWS + CONCAT + CPY + TRANSPOSE + CONT + SSM_CONV + SILU`, 240 dispatches/round) into 1 coalesced kernel (`48/48` fired, `-0.82 ms`/MTP round).
+  - `GDN_STATE_STORE` (`478fc2c8d`): writes updated GDN state directly into `StateBuf`, eliminating `48× CPY` (`~300–450 MB` VRAM traffic/round, `-0.53 ms`/round).
+  - `MUL_FWHT` (`55f13ab05`): fuses Bonsai 2.5's Hadamard sign-flip `MUL -> RESHAPE -> FWHT` into one `fwht.comp` dispatch (`162/162` fused, `+2.1–2.2%` prefill, `+1.3%` `pp4`).
+  - `RMS_NORM_SCALE` (`3e88a7105`): fuses `96/96` GDN Q/K L2-norm `RMS_NORM + SCALE` dispatches (bit-exact float32 order).
+  - `MULTI_CPY4` (`a65d8635e`): fuses `192 -> 48` GDN `store_inputs(k, v, g, b)` `CPY` dispatches (`-24 MiB` VRAM).
+- **Speculative Decoding & Vision Fixes:**
+  - Per-model `LLAMA_MTP_HEAD_TOPK` (`f71df58bc`, `df11aa904`) and `LLAMA_DFLASH_HEAD_TOPK` (`d36592aa5`) LM-head vocab pruning for faster MTP/DFlash drafting.
+  - M-RoPE vision fix (`aeb46e43f`): allows forward position jumps on DFlash `embd_row` injection (fixes HTTP 500 on vision prompts).
+  - **Ternary Bonsai 2.5 27B (`qwen38-27b`) cumulative result:** `c1 66.55 tok/s` (`code 69.63`, greedy `82.1`, MTP round `37.23 ms`), `pp512 388.4`, `115K` 3-needle `3/3 PASS` (`198.8` pp / `45.62` tg, `11,890 MiB` VRAM).
+
+### 3. RDNA2 Vulkan MMQ, MMVQ & Flash Attention Kernels
+- **Integer-Dot MMQ / MMQ_ID Shaders:**
+  - Added scalar int-dot MMQ/MMQ_ID pipelines for **`IQ1_S`** (`84e54c034`, `+26.5%`), **`IQ1_M`** (`a7f106497`, `2.9×` faster `MUL_MAT_ID`), **`IQ4_NL`** (`42a06fc17`, `53401f6da`), **`NVFP4`** (`5a9bffc5e`, `+7.5%` Inkling prefill), and registered **`IQ1_S`/`IQ2_*`/`IQ3_*` MMQ_ID** (`fe041288b`, `+12.6%` Inkling prefill).
+  - RDNA2 `64×128` (`BS=256`, `WARP=32`) large integer MMQ tile (`2ed2d53bc`, `+21%` `Q6_K`, `+18%` `Q2_0`), `64×64` `MUL_MAT_ID` tile (`b5bc996de`), `BK_STEP=2` (`f7f33214b`), `WMITER=2` for `IQ2`/`IQ3` (`279174318`), out-of-range `_ne1` column skip (`de64cfb28`), and `QUANT_R_MMQ=2` + SWAR unpack for `Q2_0`/`Q5_K`/`Q6_K`/`Q8_0`/`IQ2_*` (`7b39bb2bd`, `a88e963f5`, `4834e5559`, `88ab379f8`, `+5.5%` Qwen3.5-9B & Bonsai prefill).
+  - RDNA2 `split_k` for under-occupied `MUL_MAT` (`09ccd480b`, GDN f32 `m=48` `-29.6%`) and contiguous/dim0-broadcast fast paths in `mul.comp` (`31118eaba`).
+- **RDNA2 MMVQ (Decode & Speculative Verify):**
+  - Column-shared A load/dequant across `NUM_COLS=2..4` (`3e22c34ce`, `ad2ad8cdc`, `912b4c401`), `Q2_0` 4×4 B-byte-transpose unpack (`254c3eba0`, 24 → 7 VALU ops) + `8 rows/WG` from `n=4` (`ceb4477b4`, `fb7148cfa`, `0fe35b20d`), `Q6_K` batch MMVQ (`fa9bc6a54`, `d21168bfd`, `+24%` Qwen3.5-9B DFlash), `Q4_K`/`Q4_0` RDNA2 rows/WG tuning (`d28d46729`, `102c53d8d`), `mul_mat_vec_id` `nei1` folding into `WorkGroupID.z` (`610d60708`, `-288` dispatches/step), and AMD 4-subgroup f32 matvec (`6d77e8134`).
+- **RDNA2 Flash Attention (`FA_SCALAR`):**
+  - Tight `Br` (`row_split=1`) decode for `D=256` (`da2fc91ae`, `+20.9%` `pp4@32K`) and `D=128` (`8cabc4902`), contiguous-block `Q4_0` V-dequant (`072e486d5`, `+23.9%` FA `q4_0` decode), multi-token GQA batching (`06832193a`, `-12.6%` FA), `wave32` `32×16` (`D=256`, `abc7f13c7`, `+32%`) and `32×32` (`D=128`, `55bc8f773`) prefill tiles, `shmem_staging` quantized `D=128` prefill (`d9c1732af`, `6f3d96add`, `+47.5%` Inkling `@32K`), `dequant_q4_0_transpose` (`79b002589`), `128 MiB` `dequant_kv_sz` cap (`99e738d61`), and chunked `64 MiB` `f16` dequant for `D>=256 >32K` (`55ca60892`).
+
+### 4. Inkling 2 Mini + DSpark & Server
+- **Inkling 2 Mini Kernel Fusions:** Extended `CONV_STEP` fusion to `1..8` tokens + speculative rollback slots (`cc4a6a232`, `-1.90 ms`/round, `+6.7%` DSpark), `TMAX=4` multi-token `LOOP_GATE`/`LOOP_APPLY` (`6ecaea0f6`), pre-multiply scale into `L2_CLIP` (`cfb3dee1a`, `-96` `MUL`/tok), large-WG `ARGMAX` up to 1024 (`57fbd4797`), DSpark draft graph cleanup (`ff3bf7752`), `ignore_merges` vocab fix (`4b570f7c4`), and `--slot-persist` prompt cache persistence across restarts/router swaps (`852a9da9a`).
 
 ### Measured Results on AMD RX 6700 XT (12 GB GDDR6, Vulkan RADV)
 
@@ -22,7 +42,9 @@
 |---|---|---:|---:|---:|---|
 | **Qwen4-35B-A3B `UD-IQ1_M`** | 256K `q8_0` two-tier | **82.6–88.0 tok/s** (`93.2` greedy) | **1,550–1,651 tok/s** short (`618`–`661` @ 203K) | ~11.9 GiB | 100% GPU MoE, `PPL 4.326`, `3/3` 203K needle |
 | **Qwen4-35B-A3B `UD-IQ2_M`** | 256K `q8_0` two-tier | **55.7–58.1 tok/s** | **791.5 tok/s** @ 13K | ~11.8 GiB | 25/40 VRAM + 15 GTT, **`PPL 4.065` (`-0.260`)** |
-| **Qwen3.5-9B / Qwen3.8-27B / Bonsai 2.5 27B / Inkling 2 Mini** | 128K–256K | Full RDNA2 GDN + MMQ/MMVQ + spec fusions | +12–47% long-ctx prefill | <12.0 GiB | Bit-exact greedy verified across all presets |
+| **Ternary Bonsai 2.5 27B (`Q2_0` + MTP)** | 128K `q4_0` | **66.6 tok/s** (`82.1` greedy) | **388.4 tok/s** (`198.8` @ 115K) | ~11.9 GiB | `3/3` 115K needle (`45.6` tg), bit-exact |
+| **Qwen3.5-9B (`Q6_K` + DFlash)** | 256K `q4_0` | **~137 tok/s** greedy | **~1,015 tok/s** (`pp512`) | <12.0 GiB | M-RoPE vision fixed, bit-exact |
+| **Inkling 2 Mini Code (`DSpark`)** | 128K `q4_0` | **~93 tok/s** greedy | **~1,031 tok/s** (`pp512`) | <12.0 GiB | `+47.5%` @ 32K prefill, bit-exact |
 
 ### Key Environment Variables
 
