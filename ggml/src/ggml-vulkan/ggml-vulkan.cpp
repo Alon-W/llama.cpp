@@ -3535,8 +3535,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     const void * spv_data;
                     uint32_t default_rows;
                 } shaders[] = {
-                    // RDNA2 Q2_0 (Bonsai 27B MTP verify): 4 rows from n=3, llama-bench pp3 +6%, pp4 +10% vs 2 rows
-                    {GGML_TYPE_Q2_0,   "mul_mat_vec_q2_0_q8_1_f32",   arr_dmmv_q2_0_q8_1_f32_len[reduc],   arr_dmmv_q2_0_q8_1_f32_data[reduc],   is_rdna2 && i >= 2 ? 4u : 2*rm_kq_int},
+                    // RDNA2 Q2_0 (Bonsai 27B MTP verify): 4 rows at n=3, 8 rows from n=4 (halves B cache traffic, pp4 126.5 -> 128.9)
+                    {GGML_TYPE_Q2_0,   "mul_mat_vec_q2_0_q8_1_f32",   arr_dmmv_q2_0_q8_1_f32_len[reduc],   arr_dmmv_q2_0_q8_1_f32_data[reduc],   is_rdna2 ? (i >= 3 ? 8u : (i == 2 ? 4u : 2*rm_kq_int)) : 2*rm_kq_int},
                     {GGML_TYPE_Q4_0,   "mul_mat_vec_q4_0_q8_1_f32",   arr_dmmv_q4_0_q8_1_f32_len[reduc],   arr_dmmv_q4_0_q8_1_f32_data[reduc],   is_rdna2 && i >= 2 ? 4u : rm_stdq_int},
                     {GGML_TYPE_Q4_1,   "mul_mat_vec_q4_1_q8_1_f32",   arr_dmmv_q4_1_q8_1_f32_len[reduc],   arr_dmmv_q4_1_q8_1_f32_data[reduc],   rm_stdq_int},
                     {GGML_TYPE_Q5_0,   "mul_mat_vec_q5_0_q8_1_f32",   arr_dmmv_q5_0_q8_1_f32_len[reduc],   arr_dmmv_q5_0_q8_1_f32_data[reduc],   rm_stdq_int},
