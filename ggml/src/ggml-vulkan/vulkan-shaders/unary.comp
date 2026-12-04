@@ -88,6 +88,11 @@ float op_gelu_quick(float x) {
 }
 
 float op_silu(float x) {
+#ifndef UNARY_MUL_FUSION
+    if (p.param1 != 0.0f) {
+        x *= p.param1;
+    }
+#endif
     return x / (1.0f + exp(-x));
 }
 

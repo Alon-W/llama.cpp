@@ -14520,6 +14520,11 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
         } else if (ctx->fused_hc_post_gate) {
             ggml_tensor * hc_post = cgraph->nodes[node_idx + ctx->num_additional_fused_ops];
             ggml_vk_dsv4_hc_post(ctx, compute_ctx, hc_post->src[0], hc_post->src[1], hc_post->src[2], hc_post->src[3], hc_post, node);
+        } else if (ctx->fused_scale_silu) {
+            ggml_tensor * silu = cgraph->nodes[node_idx + 1];
+            vk_op_unary_push_constants p = vk_op_unary_push_constants_init(src0, silu);
+            p.param1 = ggml_get_op_params_f32(node, 0);
+            ggml_vk_op_f32(ctx, compute_ctx, src0, nullptr, nullptr, nullptr, silu, GGML_OP_UNARY, std::move(p));
         } else {
             ggml_vk_scale(ctx, compute_ctx, src0, node);
         }
@@ -17040,6 +17045,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->fused_topk_moe_scale = false;
         ctx->fused_topk_qsa = false;
         ctx->fused_hc_post_gate = false;
+        ctx->fused_scale_silu = false;
         ctx->fused_l2_clip = false;
         ctx->fused_ablate = false;
         ctx->fused_mul_fwht = false;
@@ -17209,6 +17215,18 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_hc_post_gate = true;
                 fusion_string = "HC_POST_GATE_SIG";
                 std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
+            } else if (ggml_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY }) &&
+                       ggml_get_unary_op(cgraph->nodes[i + 1]) == GGML_UNARY_OP_SILU &&
+                       ggml_get_op_params_f32(cgraph->nodes[i], 1) == 0.0f &&
+                       ggml_get_op_params_f32(cgraph->nodes[i], 0) != 0.0f &&
+                       cgraph->nodes[i]->src[0]->type == GGML_TYPE_F32 &&
+                       cgraph->nodes[i + 1]->type == GGML_TYPE_F32 &&
+                       ggml_are_same_shape(cgraph->nodes[i]->src[0], cgraph->nodes[i + 1])) {
+                ctx->num_additional_fused_ops = 1;
+                ctx->fused_scale_silu = true;
+                fusion_string = "SCALE_SILU";
+                op_srcs_fused_elementwise[0] = true;
+                op_srcs_fused_elementwise[1] = true;
             } else if (ggml_vk_can_fuse(ctx, cgraph, i, rms_norm_mul_add_mul_pattern)) {
                 ctx->num_additional_fused_ops = 3;
                 ctx->fused_rms_norm_mode = RMS_NORM_MUL_ADD_MUL;
@@ -17408,6 +17426,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_topk_moe_scale = false;
                 ctx->fused_topk_qsa = false;
                 ctx->fused_hc_post_gate = false;
+        ctx->fused_scale_silu = false;
                 ctx->fused_l2_clip = false;
                 ctx->fused_ablate = false;
                 ctx->fused_mul_fwht = false;

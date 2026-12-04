@@ -1457,6 +1457,7 @@ struct ggml_backend_vk_context {
     // QSA indexer gather+add+top_k fused into one radix-select
     bool fused_topk_qsa {};
     bool fused_hc_post_gate {};
+    bool fused_scale_silu {};
     bool fused_l2_clip {};
     bool fused_ablate {};
     bool fused_mul_fwht {};
