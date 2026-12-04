@@ -1,0 +1,48 @@
+#version 450
+
+// Fused 4-way 2D-strided f32 copy (used for GDN rs_replay store_inputs k, v, g, b).
+// Each copy i has ne[i] = row_len[i] * n_rows[i] elements, with contiguous rows of row_len[i]
+// floats separated by s_stride[i] / d_stride[i] floats.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter
+{
+    uint end0; uint row_len0; uint s_off0; uint s_str0; uint d_off0; uint d_str0;
+    uint end1; uint row_len1; uint s_off1; uint s_str1; uint d_off1; uint d_str1;
+    uint end2; uint row_len2; uint s_off2; uint s_str2; uint d_off2; uint d_str2;
+    uint end3; uint row_len3; uint s_off3; uint s_str3; uint d_off3; uint d_str3;
+};
+
+layout(binding = 0, std430) readonly  buffer S0 { float s0[]; };
+layout(binding = 1, std430) writeonly buffer D0 { float d0[]; };
+layout(binding = 2, std430) readonly  buffer S1 { float s1[]; };
+layout(binding = 3, std430) writeonly buffer D1 { float d1[]; };
+layout(binding = 4, std430) readonly  buffer S2 { float s2[]; };
+layout(binding = 5, std430) writeonly buffer D2 { float d2[]; };
+layout(binding = 6, std430) readonly  buffer S3 { float s3[]; };
+layout(binding = 7, std430) writeonly buffer D3 { float d3[]; };
+
+void main() {
+    const uint idx = gl_GlobalInvocationID.x;
+    if (idx < end0) {
+        const uint r = idx / row_len0;
+        const uint c = idx - r * row_len0;
+        d0[d_off0 + r * d_str0 + c] = s0[s_off0 + r * s_str0 + c];
+    } else if (idx < end1) {
+        const uint k = idx - end0;
+        const uint r = k / row_len1;
+        const uint c = k - r * row_len1;
+        d1[d_off1 + r * d_str1 + c] = s1[s_off1 + r * s_str1 + c];
+    } else if (idx < end2) {
+        const uint k = idx - end1;
+        const uint r = k / row_len2;
+        const uint c = k - r * row_len2;
+        d2[d_off2 + r * d_str2 + c] = s2[s_off2 + r * s_str2 + c];
+    } else if (idx < end3) {
+        const uint k = idx - end2;
+        const uint r = k / row_len3;
+        const uint c = k - r * row_len3;
+        d3[d_off3 + r * d_str3 + c] = s3[s_off3 + r * s_str3 + c];
+    }
+}

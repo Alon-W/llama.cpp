@@ -1069,6 +1069,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_loop_apply_f32;
     vk_pipeline pipeline_conv_step_f32;
     vk_pipeline pipeline_conv_replay_silu_f32;
+    vk_pipeline pipeline_multi_cpy4_f32;
     vk_pipeline pipeline_rel_pos_mask_f16_f16;
     vk_pipeline pipeline_rel_pos_mask_f32_f16;
     vk_pipeline pipeline_inkling_ew_f32[3];
@@ -1458,6 +1459,8 @@ struct ggml_backend_vk_context {
     // GET_ROWS, CONCAT, ..., CPY(tail, hist_dst), TRANSPOSE, CONT, SSM_CONV, SILU: offsets of CPY, SSM_CONV, SILU
     int fused_conv_replay_k[3] {};
     bool fused_conv_replay_silu {};
+    int fused_multi_cpy4_k[4] {};
+    bool fused_multi_cpy4 {};
     int fused_inkling_ew {-1};
     bool fused_skip_overlap_check {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};

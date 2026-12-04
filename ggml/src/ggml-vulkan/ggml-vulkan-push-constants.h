@@ -328,6 +328,13 @@ struct vk_op_conv_replay_silu_push_constants {
     uint32_t d_off; uint32_t d_nb1; uint32_t d_nb2;
 };
 
+struct vk_op_multi_cpy4_push_constants {
+    uint32_t end0; uint32_t row_len0; uint32_t s_off0; uint32_t s_str0; uint32_t d_off0; uint32_t d_str0;
+    uint32_t end1; uint32_t row_len1; uint32_t s_off1; uint32_t s_str1; uint32_t d_off1; uint32_t d_str1;
+    uint32_t end2; uint32_t row_len2; uint32_t s_off2; uint32_t s_str2; uint32_t d_off2; uint32_t d_str2;
+    uint32_t end3; uint32_t row_len3; uint32_t s_off3; uint32_t s_str3; uint32_t d_off3; uint32_t d_str3;
+};
+
 struct vk_op_ablate_push_constants {
     uint32_t ne00;
     uint32_t nb01; uint32_t nb02; uint32_t nb03;
