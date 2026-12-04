@@ -4313,6 +4313,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     for (ggml_type k_type : lightning_indexer_k_types) {
         const std::string name = "lightning_indexer_" + std::string(ggml_type_name(k_type)) + "_k_f32";
         ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_f32[k_type], name.c_str(), lightning_indexer_f32_len, lightning_indexer_f32_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type)}, 1, true);
+        const std::string name_bt32 = "lightning_indexer_bt32_" + std::string(ggml_type_name(k_type)) + "_k_f32";
+        ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_bt32_f32[k_type], name_bt32.c_str(), lightning_indexer_bt32_f32_len, lightning_indexer_bt32_f32_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type)}, 1, true);
     }
 
     {
@@ -9796,13 +9798,37 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const uint32_t cm2_min_reuse = KV >= 8192 ? 4096 : 8192;
     // Query reuse must cover the conversion and synchronization cost.
     const bool cm2_dequant_kv = KV >= 4096 && neq1 >= cm2_min_queries && (uint64_t) neq1 * qk_ratio >= cm2_min_reuse;
+    float scale         = 1.0f;
+    float max_bias      = 0.0f;
+    float logit_softcap = 0.0f;
+
+    memcpy(&scale,         (const float *) dst->op_params + 0, sizeof(float));
+    memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
+    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
+
+    if (logit_softcap != 0) {
+        scale /= logit_softcap;
+    }
+
+    // Sparse mask hint (op_params[4]): compact the <= n_kv_max finite positions and gather only those.
+    const int32_t n_kv_max = mask ? ggml_get_op_params_i32(dst, 4) : 0;
+    static const bool disable_sparse = getenv("GGML_VK_FA_SPARSE_DISABLE") != nullptr;
+    // Sparse QSA prefill: when KV >= 4 * n_kv_max and GQA is available, skip dense KV dequant
+    // and dispatch one GQA workgroup per query token over the <= n_kv_max compacted positions.
+    const bool want_sparse_prefill = !disable_sparse && !rel_table && n_kv_max > 0 && mask &&
+                                     max_bias == 0.0f && logit_softcap == 0.0f &&
+                                     N > 8 && nem0 == KV &&
+                                     (int64_t)KV >= std::max<int64_t>(4096, 4 * (int64_t)n_kv_max) &&
+                                     qk_ratio > 1 && qk_ratio <= 32 &&
+                                     qk_ratio * nek2 == neq2 && nek2 == nev2 && nem2 <= 1;
+
     // On RDNA2 dGPU at head size 128, quantized FA MMQ with shmem_staging=1 beats f16 dequant_kv
     // across all depths (0..128K, +4.1% pp2048, +12.8% d16k, +2.8% d32k) and saves 128 MiB scratch.
     const bool rdna2_skip_dequant_128 = ctx->device->vendor_id == VK_VENDOR_ID_AMD &&
                                         ctx->device->architecture == vk_device_architecture::AMD_RDNA2 &&
                                         !ctx->device->uma && HSK == 128 && HSV == 128 &&
                                         k_quant && v_quant;
-    const bool use_dequant_kv = !rdna2_skip_dequant_128 && ((k_quant && v_quant) || kv_raw_strided) && neq1 >= 64 &&
+    const bool use_dequant_kv = !want_sparse_prefill && !rdna2_skip_dequant_128 && ((k_quant && v_quant) || kv_raw_strided) && neq1 >= 64 &&
                                 is_dense_kv_cache(k) && is_dense_kv_cache(v) &&
                                 (uint64_t)ggml_nelements(k) * kv_scratch_ts <= ctx->device->properties.limits.maxStorageBufferRange &&
                                 (uint64_t)ggml_nelements(v) * kv_scratch_ts <= ctx->device->properties.limits.maxStorageBufferRange &&
@@ -9835,7 +9861,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         }();
         // Gate to D>=256 (global attention on Qwen3.5/3.8; D=128 Inkling has 40 SWA layers where
         // dequantizing masked chunks loses to shmem_staging=1 quantized FA).
-        const bool can_chunk = (!use_dequant_kv || force_chunk_kv > 0) && !kv_raw_strided && k_quant && v_quant && neq1 >= 64 &&
+        const bool can_chunk = !want_sparse_prefill && (!use_dequant_kv || force_chunk_kv > 0) && !kv_raw_strided && k_quant && v_quant && neq1 >= 64 &&
                                (force_chunk_kv > 0 || (HSK >= 256 && HSV >= 256)) &&
                                nek3 == 1 && nev3 == 1 &&
                                is_dense_kv_cache(k) && is_dense_kv_cache(v) &&
@@ -9874,7 +9900,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const uint32_t max_gqa = std::min(tuning_params.block_rows, 32u);
 
     bool gqa_multi_tok = false;
-    if (!rel_table && N <= 8 && qk_ratio > 1 && qk_ratio <= max_gqa &&
+    if (!rel_table && (N <= 8 || want_sparse_prefill) && qk_ratio > 1 && qk_ratio <= max_gqa &&
         qk_ratio * nek2 == neq2 && nek2 == nev2 && (nem2 <= 1 || (nem2 == neq2 && mask->ne[3] == neq3 && !ctx->device->coopmat2 && !ctx->device->coopmat1_fa_support))) {
         // a mask per head (relative-position bias) keeps the grouping: the shader steps the mask by one head per row
         // grouped query attention - make the N dimension equal to gqa_ratio, reduce
@@ -9885,8 +9911,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                               ctx->device->architecture != AMD_GCN &&
                               ctx->device->architecture != AMD_RDNA3 &&
                               ctx->device->architecture != AMD_RDNA4 && !ctx->device->uma;
-        const int32_t n_kv_max_hint = mask ? ggml_get_op_params_i32(dst, 4) : 0;
-        if (is_rdna2 && tuning_params.path == FA_SCALAR && neq1 > 1 && nem2 <= 1 && n_kv_max_hint == 0 &&
+        if (is_rdna2 && tuning_params.path == FA_SCALAR && neq1 > 1 && nem2 <= 1 && n_kv_max == 0 &&
             neq1 * qk_ratio <= 32 && ((HSK == 256 && HSV == 256) || (HSK == 128 && HSV == 128)) &&
             KV >= 1024 && (nbq1 % 16) == 0 && (nbq2 % 16) == 0) {
             gqa_multi_tok = true;
@@ -9900,25 +9925,11 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
 
     tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, N, KV, k_type_eff, v_type_eff, f32acc, qk_ratio);
 
-    float scale         = 1.0f;
-    float max_bias      = 0.0f;
-    float logit_softcap = 0.0f;
-
-    memcpy(&scale,         (const float *) dst->op_params + 0, sizeof(float));
-    memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
-    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
-
-    if (logit_softcap != 0) {
-        scale /= logit_softcap;
-    }
-
-    // Sparse mask hint (op_params[4]): compact the <= n_kv_max finite positions and gather only those.
-    const int32_t n_kv_max = mask ? ggml_get_op_params_i32(dst, 4) : 0;
-    static const bool disable_sparse = getenv("GGML_VK_FA_SPARSE_DISABLE") != nullptr;
     const bool kv_f16 = k_type_eff == GGML_TYPE_F16 && v_type_eff == GGML_TYPE_F16;
     // cm2 dense is fast, so it needs a larger reduction to win.
-    // With quantized K/V, sparse only breaks even around 16x (measured on RDNA3/RDNA4).
-    const int64_t min_ratio = tuning_params.path == FA_COOPMAT2 ? 4 : (kv_f16 ? 2 : 16);
+    // With quantized K/V, sparse only breaks even around 16x (measured on RDNA3/RDNA4);
+    // for sparse QSA prefill, 4x already wins big by avoiding dense KV dequant and host GTT scans.
+    const int64_t min_ratio = tuning_params.path == FA_COOPMAT2 ? 4 : (kv_f16 ? 2 : (want_sparse_prefill ? 4 : 16));
     // coopmat2 vector decode requires 8B strides.
     auto sparse_gather_aligned = [](const ggml_tensor * t) {
         return (t->type != GGML_TYPE_F16 && t->type != GGML_TYPE_BF16) ||
@@ -11083,7 +11094,9 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
     case GGML_OP_LIGHTNING_INDEXER:
         // only the k type selects a pipeline, the other types are fixed by ggml_lightning_indexer()
         if (ggml_vk_lightning_indexer_k_type_supported(src1->type)) {
-            return ctx->device->pipeline_lightning_indexer_f32[src1->type];
+            return src0->ne[2] >= 16
+                ? ctx->device->pipeline_lightning_indexer_bt32_f32[src1->type]
+                : ctx->device->pipeline_lightning_indexer_f32[src1->type];
         }
         return nullptr;
     case GGML_OP_GATED_DELTA_NET:
@@ -12157,9 +12170,10 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
     const uint32_t n_streams = q->ne[3];
     const uint32_t n_masks   = m->ne[3];
 
-    // one workgroup per tile of 64 keys and 8 tokens, see lightning_indexer.comp
+    // one workgroup per tile of 64 keys and BT tokens (BT=32 for prefill n_tokens>=16, BT=8 otherwise)
+    const uint32_t bt         = n_tokens >= 16 ? 32u : 8u;
     const uint32_t n_tiles_kv = CEIL_DIV(n_kv, 64);
-    const uint32_t n_tiles_t  = CEIL_DIV(n_tokens, 8);
+    const uint32_t n_tiles_t  = CEIL_DIV(n_tokens, bt);
 
     // q, w and dst are f32 and m is f16, so their strides are passed in elements;
     // k may be quantized, so its strides stay in bytes
