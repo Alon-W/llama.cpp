@@ -1132,6 +1132,7 @@ struct vk_device_struct {
 
     vk_pipeline pipeline_fa_sparse_compact;
     vk_pipeline pipeline_fa_sparse_compact_subgroup;
+    vk_pipeline pipeline_fa_sparse_union4;
     bool fa_sparse_compact_use_subgroups;
 
     vk_pipeline pipeline_flash_attn_split_k_reduce;

@@ -1,0 +1,92 @@
+#version 450
+
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0, std430) readonly  buffer InBuf  { int32_t data_in[];  };
+layout(binding = 1, std430) writeonly buffer OutBuf { int32_t data_out[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint n_sel;       // per-token sparse list length (e.g. 2051)
+    uint n_union_max; // output stride per 4-token group (= 4 * n_sel)
+    uint nem1;        // total tokens (= 4 * n_groups)
+    uint nem2;
+} p;
+
+// 12,288 slots > max 4 * 2051 = 8,204 elements (load factor <= 0.67 -> guaranteed termination).
+// Total LDS: 12288 * 4B (keys) + 1536 * 4B (4-bit masks) = 54 KiB (< 64 KiB RDNA2 LDS).
+const uint HT_SIZE = 12288u;
+
+shared uint ht_key[HT_SIZE];
+shared uint ht_mask[HT_SIZE / 8u];
+shared uint s_count;
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint g   = gl_WorkGroupID.x; // 0 .. nem1/4 - 1
+    const uint i2  = gl_WorkGroupID.y;
+    const uint i3  = gl_WorkGroupID.z;
+
+    const uint n_groups = p.nem1 >> 2u;
+    const uint in_base  = (((i3 * p.nem2 + i2) * p.nem1) + (g << 2u)) * p.n_sel;
+    const uint out_base = (((i3 * p.nem2 + i2) * n_groups) + g) * p.n_union_max;
+
+    for (uint i = tid; i < HT_SIZE; i += 256u) {
+        ht_key[i] = 0xFFFFFFFFu;
+    }
+    for (uint i = tid; i < HT_SIZE / 8u; i += 256u) {
+        ht_mask[i] = 0u;
+    }
+    if (tid == 0u) {
+        s_count = 0u;
+    }
+    barrier();
+
+    // Insert all 4 tokens' selected KV cell indices into the LDS hash table,
+    // recording a 4-bit token membership mask per unique KV cell.
+    for (uint dt = 0u; dt < 4u; ++dt) {
+        const uint row_off = in_base + dt * p.n_sel;
+        const uint bit     = 1u << dt;
+        for (uint pos = tid; pos < p.n_sel; pos += 256u) {
+            const int c = data_in[row_off + pos];
+            if (c < 0) {
+                continue;
+            }
+            const uint key = uint(c);
+            uint slot = (key * 2654435761u) >> 18u;
+            if (slot >= HT_SIZE) {
+                slot -= HT_SIZE;
+            }
+            for (uint probe = 0u; probe < 256u; ++probe) {
+                const uint prev = atomicCompSwap(ht_key[slot], 0xFFFFFFFFu, key);
+                if (prev == 0xFFFFFFFFu || prev == key) {
+                    atomicOr(ht_mask[slot >> 3u], bit << ((slot & 7u) * 4u));
+                    break;
+                }
+                slot = (slot + 1u == HT_SIZE) ? 0u : (slot + 1u);
+            }
+        }
+    }
+    barrier();
+
+    // Compact unique entries as (kv_col | (tok_mask << 24)) into data_out.
+    for (uint i = tid; i < HT_SIZE; i += 256u) {
+        const uint key = ht_key[i];
+        if (key != 0xFFFFFFFFu) {
+            const uint m = (ht_mask[i >> 3u] >> ((i & 7u) * 4u)) & 0xFu;
+            const uint dst_idx = atomicAdd(s_count, 1u);
+            if (dst_idx < p.n_union_max) {
+                data_out[out_base + dst_idx] = int(key | (m << 24u));
+            }
+        }
+    }
+    barrier();
+
+    // Pad at least one full Bc tile (64 entries) with -1 so flash_attn.comp early-breaks cleanly.
+    const uint cnt     = min(s_count, p.n_union_max);
+    const uint pad_end = min(cnt + 64u, p.n_union_max);
+    for (uint i = cnt + tid; i < pad_end; i += 256u) {
+        data_out[out_base + i] = -1;
+    }
+}

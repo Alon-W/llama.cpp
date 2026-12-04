@@ -85,6 +85,7 @@ layout (push_constant) uniform parameter {
 #define CHUNKED_DEQUANT_BIT (1u<<25)
 #define GQA_MULTI_TOK_BIT (1u<<26)
 #define SPARSE_DIRECT_BIT (1u<<27)
+#define SPARSE_UNION_BIT (1u<<28)
 #define N_LOG2_MASK 0xFFFF
 
 layout (binding = 4) readonly buffer S {float data_s[];};
@@ -211,7 +212,7 @@ void init_indices()
         }
     } else if (p.gqa_ratio > 1) {
         i = 0;
-        gqa_iq1 = gl_WorkGroupID.x;
+        gqa_iq1 = ((p.mask_n_head_log2 & SPARSE_UNION_BIT) != 0u) ? (gl_WorkGroupID.x << 2u) : gl_WorkGroupID.x;
         split_k_index = 0;
     } else {
         i = gl_WorkGroupID.x;
@@ -260,8 +261,13 @@ void init_indices()
     // Sparse: the tile shares one mask row (gqa heads, or Br==1). split_k
     // partitions the n_kv_max blocks.
     if (USE_SPARSE) {
-        uint32_t qrow = (p.gqa_ratio > 1) ? gqa_iq1 : (i * Br);
-        sparse_base = (((iq3 % p.nem3) * p.nem2 + (iq2 % p.nem2)) * p.nem1 + qrow) * p.split_kv;
+        if ((p.mask_n_head_log2 & SPARSE_UNION_BIT) != 0u) {
+            uint32_t n_groups = p.nem1 >> 2u;
+            sparse_base = (((iq3 % p.nem3) * p.nem2 + (iq2 % p.nem2)) * n_groups + gl_WorkGroupID.x) * p.split_kv;
+        } else {
+            uint32_t qrow = (p.gqa_ratio > 1) ? gqa_iq1 : (i * Br);
+            sparse_base = (((iq3 % p.nem3) * p.nem2 + (iq2 % p.nem2)) * p.nem1 + qrow) * p.split_kv;
+        }
 
         uint32_t total_blocks = CEIL_DIV(p.split_kv, Bc);
         uint32_t per_blocks   = CEIL_DIV(total_blocks, p.k_num);
@@ -278,7 +284,7 @@ bool fa_kv_index(uint lin, out uint kv_col) {
             return false;
         }
         int idx = data_sparse[sparse_base + lin];
-        kv_col = idx >= 0 ? uint(idx) : 0;
+        kv_col = idx >= 0 ? (((p.mask_n_head_log2 & SPARSE_UNION_BIT) != 0u) ? (uint(idx) & 0x00FFFFFFu) : uint(idx)) : 0;
         return idx >= 0;
     }
     kv_col = lin;

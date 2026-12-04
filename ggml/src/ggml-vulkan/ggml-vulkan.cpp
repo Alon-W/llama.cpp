@@ -3804,6 +3804,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         } else {
             ggml_vk_create_pipeline(device, device->pipeline_fa_sparse_compact, "fa_sparse_compact", fa_sparse_compact_len, fa_sparse_compact_data, "main", 2, sizeof(vk_op_flash_attn_sparse_compact_push_constants), {1, 1, 1}, {compact_max}, 1, true);
         }
+        if (device->properties.limits.maxComputeSharedMemorySize >= 56320) {
+            ggml_vk_create_pipeline(device, device->pipeline_fa_sparse_union4, "fa_sparse_union4", fa_sparse_union4_len, fa_sparse_union4_data, "main", 2, 4 * sizeof(uint32_t), {1, 1, 1}, {}, 1, true);
+        }
     }
 
     if (device->subgroup_clustered && device->subgroup_require_full_support) {
@@ -9909,6 +9912,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const uint32_t max_gqa = std::min(tuning_params.block_rows, 32u);
 
     bool gqa_multi_tok = false;
+    bool use_sparse_union4 = false;
+    static const bool disable_union4 = getenv("LLAMA_QSA_UNION4") != nullptr && atoi(getenv("LLAMA_QSA_UNION4")) == 0;
     if (!rel_table && (N <= 8 || want_sparse_prefill) && qk_ratio > 1 && qk_ratio <= max_gqa &&
         qk_ratio * nek2 == neq2 && nek2 == nev2 && (nem2 <= 1 || (nem2 == neq2 && mask->ne[3] == neq3 && !ctx->device->coopmat2 && !ctx->device->coopmat1_fa_support))) {
         // a mask per head (relative-position bias) keeps the grouping: the shader steps the mask by one head per row
@@ -9920,7 +9925,17 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                               ctx->device->architecture != AMD_GCN &&
                               ctx->device->architecture != AMD_RDNA3 &&
                               ctx->device->architecture != AMD_RDNA4 && !ctx->device->uma;
-        if (is_rdna2 && tuning_params.path == FA_SCALAR && neq1 > 1 && nem2 <= 1 && n_kv_max == 0 &&
+        if (direct_sparse && !disable_union4 && ctx->device->pipeline_fa_sparse_union4 != nullptr &&
+            tuning_params.path == FA_SCALAR && neq1 >= 4 && (neq1 % 4) == 0 && nem2 <= 1 &&
+            gqa_ratio == 8 && HSK == 256 && HSV == 256 && n_kv_max <= 2052 &&
+            (nbq1 % 16) == 0 && (nbq2 % 16) == 0) {
+            // Multi-token union-sparse FA: group 4 consecutive query tokens (32 rows = Br) over the
+            // exact union of their selected KV cells (4-bit membership mask in bits 24..27).
+            use_sparse_union4 = true;
+            gqa_multi_tok = true;
+            N = gqa_ratio * 4u;
+            workgroups_x = (uint32_t)(neq1 / 4);
+        } else if (is_rdna2 && tuning_params.path == FA_SCALAR && neq1 > 1 && nem2 <= 1 && n_kv_max == 0 &&
             neq1 * qk_ratio <= 32 && ((HSK == 256 && HSV == 256) || (HSK == 128 && HSV == 128)) &&
             KV >= 1024 && (nbq1 % 16) == 0 && (nbq2 % 16) == 0) {
             gqa_multi_tok = true;
@@ -10129,6 +10144,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     if (use_chunked_dequant_kv) {
         split_kv = chunk_kv;
         split_k = CEIL_DIV(KV, chunk_kv);
+    } else if (use_sparse_union4) {
+        split_kv = (uint32_t)(4 * n_kv_max);
+        split_k  = 1;
     } else if (use_sparse) {
         split_kv = (uint32_t)n_kv_max;
         const uint32_t total_blocks = CEIL_DIV((uint32_t)n_kv_max, Bc);
@@ -10213,16 +10231,19 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     }
 
     // Sparse index scratch reuses prealloc_y (mutually exclusive with mask opt).
-    // When direct_sparse is true, mask_buf already holds the compacted int32 indices.
+    // When direct_sparse is true (without union4), mask_buf already holds the compacted int32 indices.
     const bool run_sparse_compact = use_sparse && !direct_sparse;
-    const uint64_t sparse_idx_size = run_sparse_compact
-        ? sizeof(int32_t) * (uint64_t)n_kv_max * nem1 * nem2 * nem3
-        : 0;
+    const bool use_prealloc_sparse = run_sparse_compact || use_sparse_union4;
+    const uint64_t sparse_idx_size = use_sparse_union4
+        ? sizeof(int32_t) * (uint64_t)(4 * n_kv_max) * (nem1 / 4) * nem2 * nem3
+        : (run_sparse_compact
+            ? sizeof(int32_t) * (uint64_t)n_kv_max * nem1 * nem2 * nem3
+            : 0);
     vk_pipeline sparse_compact_pipeline = ctx->device->fa_sparse_compact_use_subgroups
         ? ctx->device->pipeline_fa_sparse_compact_subgroup
         : ctx->device->pipeline_fa_sparse_compact;
-    if (run_sparse_compact) {
-        ggml_pipeline_request_descriptor_sets(ctx, sparse_compact_pipeline, 1);
+    if (use_prealloc_sparse) {
+        ggml_pipeline_request_descriptor_sets(ctx, use_sparse_union4 ? ctx->device->pipeline_fa_sparse_union4 : sparse_compact_pipeline, 1);
         if (ctx->prealloc_size_y < sparse_idx_size) {
             ctx->prealloc_size_y = sparse_idx_size;
             ggml_vk_preallocate_buffers(ctx, subctx);
@@ -10244,11 +10265,11 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     vk_subbuffer mask_buf = mask ? ggml_vk_tensor_subbuffer(ctx, mask) : q_buf;
     vk_subbuffer sinks_buf = sinks ? ggml_vk_tensor_subbuffer(ctx, sinks) : q_buf;
     vk_subbuffer mask_opt_buf = use_mask_opt ? ggml_vk_subbuffer(ctx, ctx->prealloc_y, 0) : q_buf;
-    vk_subbuffer sparse_buf = direct_sparse ? mask_buf : (run_sparse_compact ? ggml_vk_subbuffer(ctx, ctx->prealloc_y, 0) : q_buf);
+    vk_subbuffer sparse_buf = use_prealloc_sparse ? ggml_vk_subbuffer(ctx, ctx->prealloc_y, 0) : (direct_sparse ? mask_buf : q_buf);
     vk_subbuffer rel_table_buf = rel_table ? ggml_vk_tensor_subbuffer(ctx, rel_table) : q_buf;
     vk_subbuffer rel_pos_buf   = rel_table ? ggml_vk_tensor_subbuffer(ctx, rel_pos)   : q_buf;
     vk_subbuffer rel_sub_buf   = rel_sub   ? ggml_vk_tensor_subbuffer(ctx, rel_sub)   : q_buf;
-    if (use_mask_opt || run_sparse_compact) {
+    if (use_mask_opt || use_prealloc_sparse) {
         // the mask opt bits and the sparse index list overwrite a matmul input converted into prealloc_y
         ctx->prealloc_y_last_pipeline_used = nullptr;
         ctx->prealloc_y_last_tensor_used = nullptr;
@@ -10310,7 +10331,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         v_buf = v_dst;
     }
 
-    uint32_t mask_n_head_log2 = ((sinks != nullptr) << 24) | (gqa_multi_tok ? (1u << 26) : 0u) | (direct_sparse ? (1u << 27) : 0u) | n_head_log2;
+    uint32_t mask_n_head_log2 = ((sinks != nullptr) << 24) | (gqa_multi_tok ? (1u << 26) : 0u) | (direct_sparse ? (1u << 27) : 0u) | (use_sparse_union4 ? (1u << 28) : 0u) | n_head_log2;
 
     if (use_mask_opt)
     {
@@ -10329,6 +10350,25 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         ggml_vk_dispatch_pipeline(ctx, subctx, pipeline_fa_mask_opt,
                                   { mask_buf, mask_opt_buf }, opt_pc,
                                   { mask_opt_num_dwords, CEIL_DIV(nem1, Br), nem2 * nem3 });
+        ggml_vk_sync_buffers(ctx, subctx);
+    }
+
+    if (use_sparse_union4)
+    {
+        struct {
+            uint32_t n_sel;
+            uint32_t n_union_max;
+            uint32_t nem1;
+            uint32_t nem2;
+        } u4_pc = {
+            (uint32_t)n_kv_max,
+            (uint32_t)(4 * n_kv_max),
+            nem1,
+            nem2,
+        };
+        ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_fa_sparse_union4,
+                                  { mask_buf, sparse_buf }, u4_pc,
+                                  { nem1 / 4, nem2, nem3 });
         ggml_vk_sync_buffers(ctx, subctx);
     }
 
@@ -10520,7 +10560,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     if (use_dequant_kv) {
         ctx->prealloc_x_need_sync = true;
     }
-    if (use_mask_opt || run_sparse_compact) {
+    if (use_mask_opt || use_prealloc_sparse) {
         ctx->prealloc_y_need_sync = true;
     }
 }
