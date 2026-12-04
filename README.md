@@ -1,4 +1,48 @@
-> **This fork (`inkling-rdna2`):** Inkling 2 Mini tuned for AMD RDNA2 on Vulkan: faster kernels, attention without the 800 MB per-head mask, and the official DSpark drafter. Results and usage: [INKLING-RDNA2.md](INKLING-RDNA2.md).
+> **This fork (`inkling-rdna2`):** AMD RDNA2 / Vulkan inference fork of `llama.cpp` — heavily tuned for **12 GB RX 6700 XT (gfx1031, RADV)** across **Qwen4-35B-A3B**, **Qwen3.5/3.8 & Ternary Bonsai 2.5 27B**, and **Inkling 2 Mini**. Previous Inkling write-up: [INKLING-RDNA2.md](INKLING-RDNA2.md).
+
+## Fork Optimizations (AMD RDNA2 / Vulkan)
+
+### 1. Qwen4-35B-A3B (`qwen4exp`) — 256K–512K Context & Two-Tier Memory on 12 GB VRAM
+- **Two-Tier QSA KV Cache (`LLAMA_QSA_KV_HOST=1`, `LLAMA_QSA_IDX_TYPE=q4_0`):** Keeps the tiny Tier-1 Lightning Indexer (`idx_`) in `eDeviceLocal` VRAM while placing the sparse-attended Tier-2 K/V cache (`q8_0` or `q4_0`) in GPU-accessible pinned host RAM (`GTT`, zero CPU graph splits). Unlocks **256K** (and **512K**) context on 12 GB VRAM with `3/3` 203K-token needle retrieval and `0` ring timeouts.
+- **Direct `I32` Sparse Index Path (`LLAMA_QSA_DIRECT_IDX=1`):** Emits compacted `[n_sel, n_tokens]` `int32` KV indices directly from `top_k_mask_i32` (with a 512-element LDS bitonic sort) into Flash Attention when `n_kv >= 8192`, eliminating the `128–256 MiB` `F16` `-inf`/0 mask tensor and `fa_sparse_compact` scan (`TOP_K_MASK` `5.86 -> 0.54 ms`, **`10.8×` faster**).
+- **Sparse QSA Flash Attention Prefill + Multi-Token Union-Sparse FA (`LLAMA_QSA_UNION4=1`):** Enables `use_sparse` + GQA for long-context prefill (skipping dense KV dequant/scans over 64K–256K tokens) and groups `G = 4` consecutive query tokens into one `Br = 32` workgroup (`fa_sparse_union4.comp`) over the exact deduplicated union of their selected KV cells (4-bit membership mask packed in bits `24..27`, early-break on `-1`). Cuts `FLASH_ATTN_EXT` at 64K `q8_0` from **`370.1 -> 211.1 ms`**, pushing **`pp65536` (`q8_0`) to `1,011.8 tok/s`** and **203K-token `q8_0` prefill from `363.5 -> 618.3+ tok/s` (`+70%`)**.
+- **Lightning Indexer `BT = 32` Prefill Tile:** Adds a prefill-specialized `lightning_indexer_bt32_f32` pipeline (`n_tokens >= 16`, `4×` fewer `idx_` key reloads), cutting `LIGHTNING_INDEXER` at 64K from **`60.2 -> 22.8 ms` (`2.64×`)**.
+- **Per-Model GPU-Accessible GTT Expert Offload (`LLAMA_GTT_TENSOR_REGEX`):** Allocates selected MoE expert layers directly in GPU-accessible pinned host RAM (`GTT`, zero CPU graph splits), enabling higher-accuracy quants like **`UD-IQ2_M` (`15.09 GB`, `-0.260` PPL vs `UD-IQ1_M`)** on 12 GB VRAM at **`55.7–58.1 tok/s` decode / `791.5 tok/s` `pp13k`** (with Shard 2 Engram symlinked at `0 GB` extra disk).
+- **Qwen4 Kernel & MTP Optimizations:** `DATA_A_IQ1_M` integer-dot `mul_mmq` (`2.9×` faster `IQ1_M MUL_MAT_ID`), `HC_POST_GATE_SIG` (`SIGMOID -> SCALE -> DSV4_HC_POST`, `80/80` hits) and `SCALE_SILU` fusions, half-wave MMVQ packing, and `LLAMA_MTP_HEAD_TOPK` wired into `qwen4exp::graph_mtp`.
+
+### 2. RDNA2 Vulkan Kernels, GDN Replay & Speculative Decoding (All Models)
+- **GDN Recurrent Fusions & Direct State Replay (`LLAMA_GDN_IDS=1`):** Direct cache-indexed `GATED_DELTA_NET` (`ggml_gated_delta_net_ext_ids`), `PACKED_ROWS` (`+28%` GDN decode), plus fused `CONV_REPLAY_SILU`, `GDN_STATE_STORE`, `RMS_NORM_SCALE`, `MULTI_CPY4`, and `MUL_FWHT`.
+- **RDNA2 Integer-Dot MMQ & MMVQ Tuning:** `QUANT_R_MMQ=2` + SWAR unpack for `Q2_0`/`Q5_K`/`Q6_K`/`Q8_0`/`IQ2_*`, scalar `IQ1_S`/`IQ1_M`/`IQ4_NL`/`NVFP4` MMQ & MMQ_ID shaders, `64×128` (`BS=256`, `WARP=32`) large integer MMQ tile, column-shared `NUM_COLS=2..4` MMVQ, and `Q4_0`/`Q6_K`/`Q2_0` RDNA2 rows/WG tuning.
+- **RDNA2 Flash Attention Tuning:** `FA_SCALAR` tight `Br` (`row_split=1`) decode, multi-token GQA batching (`GQA_MULTI_TOK_BIT`), contiguous-block `Q4_0` V-dequant (`+23.9%` FA decode), `shmem_staging` quantized D=128 prefill (`+47.5%` @ 32K), and chunked 64 MiB `f16` dequant for D>=256 >32K.
+- **Speculative Decoding & Server:** Per-model `LLAMA_MTP_HEAD_TOPK` and `LLAMA_DFLASH_HEAD_TOPK` vocab pruning, Inkling 2 `DSpark` / `CONV_STEP` / `LOOP_GATE` / `L2_CLIP` / large-WG `ARGMAX` fusions, and `--slot-persist` prompt cache persistence across restarts and router swaps.
+
+### Measured Results on AMD RX 6700 XT (12 GB GDDR6, Vulkan RADV)
+
+| Model / Preset | Context & KV | Decode (MTP/Spec) | Prefill | VRAM | Notes |
+|---|---|---:|---:|---:|---|
+| **Qwen4-35B-A3B `UD-IQ1_M`** | 256K `q8_0` two-tier | **82.6–88.0 tok/s** (`93.2` greedy) | **1,550–1,651 tok/s** short (`618`–`661` @ 203K) | ~11.9 GiB | 100% GPU MoE, `PPL 4.326`, `3/3` 203K needle |
+| **Qwen4-35B-A3B `UD-IQ2_M`** | 256K `q8_0` two-tier | **55.7–58.1 tok/s** | **791.5 tok/s** @ 13K | ~11.8 GiB | 25/40 VRAM + 15 GTT, **`PPL 4.065` (`-0.260`)** |
+| **Qwen3.5-9B / Qwen3.8-27B / Bonsai 2.5 27B / Inkling 2 Mini** | 128K–256K | Full RDNA2 GDN + MMQ/MMVQ + spec fusions | +12–47% long-ctx prefill | <12.0 GiB | Bit-exact greedy verified across all presets |
+
+### Key Environment Variables
+
+```bash
+# Qwen4 two-tier QSA KV cache + direct sparse indices + G=4 union-sparse FA
+LLAMA_QSA_KV_HOST=1
+LLAMA_QSA_IDX_TYPE=q4_0
+LLAMA_QSA_DIRECT_IDX=1
+LLAMA_QSA_UNION4=1
+
+# Per-model GPU-accessible GTT expert offload (zero CPU graph splits)
+LLAMA_GTT_TENSOR_REGEX='UD-IQ2_M=blk\.([0-9]|1[0-4])\.ffn_.*_exps'
+
+# GDN direct replay + speculative LM-head top-K vocab pruning
+LLAMA_GDN_IDS=1
+LLAMA_MTP_HEAD_TOPK='Qwen3.8-27B=65536,Ternary-Bonsai-2.5-27B=65536,Qwen4-35B-A3B=49152'
+LLAMA_DFLASH_HEAD_TOPK='Qwen3.5 9B DFlash=65536'
+```
+
+---
 
 # llama.cpp
 
