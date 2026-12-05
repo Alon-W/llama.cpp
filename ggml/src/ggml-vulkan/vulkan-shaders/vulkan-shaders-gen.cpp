@@ -1082,6 +1082,7 @@ void process_shaders() {
     string_to_spv("dsv4_hc_comb_f32", "dsv4_hc_comb.comp", {});
     string_to_spv("dsv4_hc_pre_f32",  "dsv4_hc_pre.comp",  {});
     string_to_spv("hc_up_pre_q4k",    "hc_up_pre_q4k.comp", {});
+    string_to_spv("hc_up_pre_q6k",    "hc_up_pre_q6k.comp", {});
     string_to_spv("dsv4_hc_post_f32", "dsv4_hc_post.comp", {});
     string_to_spv("l2_clip_f32", "l2_clip.comp", {});
     string_to_spv("ablate_f32", "ablate.comp", {});

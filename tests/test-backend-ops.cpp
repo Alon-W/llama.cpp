@@ -5065,6 +5065,7 @@ struct test_hc_up_pre : public test_case {
     const int64_t n_embd;
     const int64_t n_tokens;
     const bool    silu;   // lo = silu(scale * raw), the HC_UP_PRE_SILU fusion
+    const ggml_type type_w;
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -5074,18 +5075,18 @@ struct test_hc_up_pre : public test_case {
     bool run_whole_graph() override { return true; }
 
     std::string vars() override {
-        return VARS_TO_STR3(n_embd, n_tokens, silu);
+        return VARS_TO_STR4(n_embd, n_tokens, silu, type_w);
     }
 
     double max_nmse_err() override {
         return getenv("HC_TEST_STRICT") ? 1e-12 : 5e-4;
     }
 
-    test_hc_up_pre(int64_t n_embd = 2048, int64_t n_tokens = 1, bool silu = false)
-        : n_embd(n_embd), n_tokens(n_tokens), silu(silu) {}
+    test_hc_up_pre(int64_t n_embd = 2048, int64_t n_tokens = 1, bool silu = false, ggml_type type_w = GGML_TYPE_Q4_K)
+        : n_embd(n_embd), n_tokens(n_tokens), silu(silu), type_w(type_w) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * w  = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, 256, 4 * n_embd);
+        ggml_tensor * w  = ggml_new_tensor_2d(ctx, type_w, 256, 4 * n_embd);
         ggml_set_name(w, "w_up");
         ggml_tensor * lo = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, n_tokens);
         ggml_set_name(lo, "lo");
@@ -11242,8 +11243,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_dsv4_hc_pre(1, 4, 1));
     for (int64_t nt : {1, 2, 3, 8}) {
         for (bool silu : {false, true}) {
-            test_cases.emplace_back(new test_hc_up_pre(2048, nt, silu));
-            test_cases.emplace_back(new test_hc_up_pre(31, nt, silu));
+            for (ggml_type tw : {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K}) {
+                test_cases.emplace_back(new test_hc_up_pre(2048, nt, silu, tw));
+                test_cases.emplace_back(new test_hc_up_pre(31, nt, silu, tw));
+            }
         }
     }
     test_cases.emplace_back(new test_dsv4_hc_pre(31, 4, 17));

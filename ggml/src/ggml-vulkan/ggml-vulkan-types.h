@@ -1068,6 +1068,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_dsv4_hc_pre_f32;
     vk_pipeline pipeline_dsv4_hc_pre_gated_f32;
     vk_pipeline pipeline_hc_up_pre_q4k;
+    vk_pipeline pipeline_hc_up_pre_q6k;
     vk_pipeline pipeline_dsv4_hc_post_f32;
     vk_pipeline pipeline_l2_clip_f32;
     vk_pipeline pipeline_ablate_f32;

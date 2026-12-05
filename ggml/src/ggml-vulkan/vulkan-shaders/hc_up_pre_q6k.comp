@@ -1,0 +1,139 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+
+// hc56: q6_K variant of hc_up_pre_q4k.comp (Qwen4 UD-IQ2_M files store hc_up as q6_K); same structure.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter
+{
+    uint n_embd;
+    uint n_tokens;   // <= MAX_T
+    uint nb_b1;      // lo token stride (elements)
+    uint nbx1;       // x stream stride (elements)
+    uint nbx2;       // x token stride (elements)
+    uint nbd1;       // dst token stride (elements)
+    uint a_offset;   // weights offset (A element units)
+    uint b_offset;
+    uint x_offset;
+    uint d_offset;
+    float scale;
+    float silu_scale;   // != 0: lo = silu(silu_scale * b) (fused SCALE -> SILU producer)
+};
+
+layout(binding = 0, std430) readonly  buffer A { uint16_t data_a[]; };
+layout(binding = 1, std430) readonly  buffer B { float data_b[]; };
+layout(binding = 2, std430) readonly  buffer X { float data_x[]; };
+layout(binding = 3, std430) writeonly buffer D { float data_d[]; };
+
+const uint HC    = 4;
+const uint EPW   = 16;    // output dims per workgroup
+const uint QK    = 256;
+const uint MAX_T = 8;
+
+shared float sb[MAX_T * QK];
+shared float part[MAX_T * 256];
+shared float sx[MAX_T * 64];
+shared float sw[MAX_T * 64];
+
+const uint BLOCK_UNITS = 105;  // block_q6_K: ql[128] + qh[64] + scales[16] (int8) + d (f16) = 210 B, in uint16
+
+// thread j: half h = j/2, positions l in [16*(j%2), +16), all four 32-value groups g: w[g*16 + l]
+uint yidx(const uint j, const uint i) { return (j / 2) * 128 + 16 * (j % 2) + (i % 16) + 32 * (i / 16); }
+
+void decode(const uint base, const uint j, inout float w[64]) {
+    const uint h  = j / 2;
+    const uint l0 = 16 * (j % 2);
+    const uint is = j % 2;
+    const float d = unpackHalf2x16(uint(data_a[base + 104])).x;
+    uint ra[8], rb[8], rh[8];
+    [[unroll]] for (uint k = 0; k < 8; ++k) {
+        ra[k] = uint(data_a[base + ((h * 64 + l0) >> 1) + k]);
+        rb[k] = uint(data_a[base + ((h * 64 + l0 + 32) >> 1) + k]);
+        rh[k] = uint(data_a[base + ((128 + h * 32 + l0) >> 1) + k]);
+    }
+    float ds[4];
+    [[unroll]] for (uint g = 0; g < 4; ++g) {
+        const uint sw16 = uint(data_a[base + 96 + h * 4 + g]);
+        ds[g] = d * float(int(int8_t((sw16 >> (8 * is)) & 0xFFu)));
+    }
+    [[unroll]] for (uint l = 0; l < 16; ++l) {
+        const uint sh = 8 * (l & 1);
+        const uint qa = (ra[l >> 1] >> sh) & 0xFFu;
+        const uint qb = (rb[l >> 1] >> sh) & 0xFFu;
+        const uint qh = (rh[l >> 1] >> sh) & 0xFFu;
+        w[l]      = ds[0] * float(int((qa & 0xFu) | (((qh >> 0) & 3u) << 4)) - 32);
+        w[16 + l] = ds[1] * float(int((qb & 0xFu) | (((qh >> 2) & 3u) << 4)) - 32);
+        w[32 + l] = ds[2] * float(int((qa >> 4)   | (((qh >> 4) & 3u) << 4)) - 32);
+        w[48 + l] = ds[3] * float(int((qb >> 4)   | (((qh >> 6) & 3u) << 4)) - 32);
+    }
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint nt  = n_tokens;
+
+    for (uint t = 0; t < nt; ++t) {
+        float bv = data_b[b_offset + t * nb_b1 + tid];
+        if (silu_scale != 0.0f) {
+            bv = silu_scale * bv;
+            bv = bv / (1.0f + exp(-bv));
+        }
+        sb[t * QK + tid] = bv;
+    }
+    barrier();
+
+    const uint r     = tid / 4;      // row in workgroup
+    const uint j     = tid % 4;      // quarter of the row
+    const uint e_loc = r % EPW;
+    const uint c     = r / EPW;
+    const uint e     = gl_WorkGroupID.x * EPW + e_loc;
+
+    // the weights are decoded once and reused for every token of the batch
+    float w[64];
+    [[unroll]] for (uint i = 0; i < 64; ++i) { w[i] = 0.0f; }
+    if (e < n_embd) {
+        decode(a_offset + (c * n_embd + e) * BLOCK_UNITS, j, w);
+    }
+
+    for (uint t = 0; t < nt; ++t) {
+        float acc = 0.0f;
+        [[unroll]] for (uint i = 0; i < 64; ++i) {
+            acc = fma(w[i], sb[t * QK + yidx(j, i)], acc);
+        }
+        part[t * 256 + tid] = acc;
+    }
+    barrier();
+
+    if (j == 0) {
+        for (uint t = 0; t < nt; ++t) {
+            float xv = 0.0f;
+            float wv = 0.0f;
+            if (e < n_embd) {
+                const float g = ((part[t * 256 + tid] + part[t * 256 + tid + 1]) + part[t * 256 + tid + 2]) + part[t * 256 + tid + 3];
+                wv = 1.0f / (1.0f + exp(-g));
+                xv = data_x[x_offset + e + c * nbx1 + t * nbx2];
+            }
+            sx[t * 64 + r] = xv;
+            sw[t * 64 + r] = wv;
+        }
+    }
+    barrier();
+
+    if (tid < EPW) {
+        const uint eo = gl_WorkGroupID.x * EPW + tid;
+        if (eo < n_embd) {
+            for (uint t = 0; t < nt; ++t) {
+                float result = 0.0f;
+                [[unroll]] for (uint ih = 0; ih < HC; ++ih) {
+                    result = fma(sx[t * 64 + tid + EPW * ih], sw[t * 64 + tid + EPW * ih], result);
+                }
+                data_d[d_offset + eo + t * nbd1] = scale * result;
+            }
+        }
+    }
+}
