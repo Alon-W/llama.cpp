@@ -219,6 +219,21 @@ struct vk_op_dsv4_hc_comb_push_constants {
     uint32_t n_iter;
 };
 
+struct vk_op_hc_up_pre_push_constants {
+    uint32_t n_embd;
+    uint32_t n_tokens;
+    uint32_t nb_b1;
+    uint32_t nbx1;
+    uint32_t nbx2;
+    uint32_t nbd1;
+    uint32_t a_offset;
+    uint32_t b_offset;
+    uint32_t x_offset;
+    uint32_t d_offset;
+    float scale;
+    float silu_scale; // != 0: lo = silu(silu_scale * b), the fused SCALE -> SILU producer
+};
+
 struct vk_op_dsv4_hc_pre_push_constants {
     uint32_t n_embd;
     uint32_t n_tokens;

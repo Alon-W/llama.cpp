@@ -4237,6 +4237,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     }
 
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_pre_f32,        "dsv4_hc_pre_f32",        dsv4_hc_pre_f32_len,  dsv4_hc_pre_f32_data,  "main", 3, sizeof(vk_op_dsv4_hc_pre_push_constants),  {256, 1, 1}, { 256, 0 }, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_hc_up_pre_q4k,          "hc_up_pre_q4k",          hc_up_pre_q4k_len,    hc_up_pre_q4k_data,    "main", 4, sizeof(vk_op_hc_up_pre_push_constants),    {16, 1, 1},  {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_pre_gated_f32,  "dsv4_hc_pre_gated_f32",  dsv4_hc_pre_f32_len,  dsv4_hc_pre_f32_data,  "main", 3, sizeof(vk_op_dsv4_hc_pre_push_constants),  {256, 1, 1}, { 256, 1 }, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_post_f32,       "dsv4_hc_post_f32",       dsv4_hc_post_f32_len, dsv4_hc_post_f32_data, "main", 5, sizeof(vk_op_dsv4_hc_post_push_constants), {256, 1, 1}, { 256, 1 }, 1);
     ggml_vk_create_pipeline(device, device->pipeline_inkling_ew_f32[0],      "inkling_ew_ctrl_f32",    inkling_ew_f32_len, inkling_ew_f32_data, "main", 5, sizeof(vk_op_inkling_ew_push_constants), {256, 1, 1}, { 0, 256 }, 1);
@@ -8372,6 +8373,38 @@ void ggml_vk_dsv4_hc_pre(ggml_backend_vk_context * ctx, vk_context& subctx, cons
     init_pushconst_tensor_offsets(ctx, pc, x, weights, nullptr, nullptr, dst);
 
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { x_buf, w_buf, d_buf }, pc, { n_embd, n_tokens, 1 });
+}
+
+// hc54: MUL_MAT(w_up q4_K, k=256) -> views -> DSV4_HC_PRE(gated) as one dispatch (see hc_up_pre_q4k.comp)
+static void ggml_vk_hc_up_pre(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * mm, ggml_tensor * dst, const ggml_tensor * silu_scale_node = nullptr) {
+    const ggml_tensor * w  = mm->src[0];
+    // with the SCALE -> SILU producer fused, read its input and apply silu(scale * x) on load
+    const ggml_tensor * lo = silu_scale_node ? silu_scale_node->src[0] : mm->src[1];
+    const ggml_tensor * x  = dst->src[0];
+    vk_pipeline pipeline = ctx->device->pipeline_hc_up_pre_q4k;
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+
+    const uint32_t a_mis = get_misalign_bytes(ctx, w);
+    GGML_ASSERT(a_mis % 4 == 0);
+
+    const vk_subbuffer a_buf = ggml_vk_tensor_subbuffer(ctx, w,   true);
+    const vk_subbuffer b_buf = ggml_vk_tensor_subbuffer(ctx, lo,  true);
+    const vk_subbuffer x_buf = ggml_vk_tensor_subbuffer(ctx, x,   true);
+    const vk_subbuffer d_buf = ggml_vk_tensor_subbuffer(ctx, dst, true);
+
+    const uint32_t n_embd   = (uint32_t) dst->ne[0];
+    const uint32_t n_tokens = (uint32_t) x->ne[2];
+    vk_op_hc_up_pre_push_constants pc = {
+        n_embd, n_tokens,
+        ggml_vk_nb_elem(lo, 1), ggml_vk_nb_elem(x, 1), ggml_vk_nb_elem(x, 2), ggml_vk_nb_elem(dst, 1),
+        a_mis / 4,
+        get_misalign_bytes(ctx, lo)  / (uint32_t) sizeof(float),
+        get_misalign_bytes(ctx, x)   / (uint32_t) sizeof(float),
+        get_misalign_bytes(ctx, dst) / (uint32_t) sizeof(float),
+        ggml_get_op_params_f32(dst, 0),
+        silu_scale_node ? ggml_get_op_params_f32(silu_scale_node, 0) : 0.0f,
+    };
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a_buf, b_buf, x_buf, d_buf }, pc, { n_embd, n_tokens, 1 });
 }
 
 // mode 0: a=forget, b=gain, c=cur, d=message; mode 1: a=gate, b=up, p = scales
@@ -14586,6 +14619,8 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
         } else if (ctx->fused_hc_post_gate) {
             ggml_tensor * hc_post = cgraph->nodes[node_idx + ctx->num_additional_fused_ops];
             ggml_vk_dsv4_hc_post(ctx, compute_ctx, hc_post->src[0], hc_post->src[1], hc_post->src[2], hc_post->src[3], hc_post, node);
+        } else if (ctx->fused_hc_up_pre) {
+            ggml_vk_hc_up_pre(ctx, compute_ctx, cgraph->nodes[node_idx + ctx->fused_hc_up_mm_off], cgraph->nodes[node_idx + ctx->num_additional_fused_ops], node);
         } else if (ctx->fused_scale_silu) {
             ggml_tensor * silu = cgraph->nodes[node_idx + 1];
             vk_op_unary_push_constants p = vk_op_unary_push_constants_init(src0, silu);
@@ -14877,7 +14912,9 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         break;
     case GGML_OP_MUL_MAT:
-        if (ctx->fused_ablate) {
+        if (ctx->fused_hc_up_pre) {
+            ggml_vk_hc_up_pre(ctx, compute_ctx, node, cgraph->nodes[node_idx + ctx->num_additional_fused_ops]);
+        } else if (ctx->fused_ablate) {
             ggml_vk_ablate(ctx, compute_ctx, src1, src0, cgraph->nodes[node_idx + 2]);
         } else {
             ggml_vk_mul_mat(ctx, compute_ctx, cgraph, node_idx);
@@ -16242,6 +16279,91 @@ static bool ggml_vk_can_fuse_hc_post_gate_sig(const struct ggml_cgraph * cgraph,
            ggml_are_same_shape(sigmoid->src[0], scale_out);
 }
 
+static bool ggml_vk_is_noop_view(const ggml_tensor * t) {
+    return t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW || t->op == GGML_OP_PERMUTE ||
+           t->op == GGML_OP_TRANSPOSE || t->op == GGML_OP_NONE;
+}
+
+// hc54: MUL_MAT(q4_K w_up, k == 256, small batch) whose only consumer is a reshape feeding DSV4_HC_PRE(gated, hc == 4)
+// as its gate, with only no-op view nodes in between. Returns the DSV4_HC_PRE node index, or -1.
+static int ggml_vk_match_hc_up_pre(const struct ggml_cgraph * cgraph, int i) {
+    static const bool disabled = getenv("GGML_VK_DISABLE_HC_UP_PRE") != nullptr;
+    const ggml_tensor * mm = cgraph->nodes[i];
+    if (disabled || mm->op != GGML_OP_MUL_MAT) {
+        return -1;
+    }
+    const ggml_tensor * w  = mm->src[0];
+    const ggml_tensor * lo = mm->src[1];
+    if (w->type != GGML_TYPE_Q4_K || w->ne[0] != 256 || w->ne[2] != 1 || w->ne[3] != 1 || !ggml_is_contiguous(w) ||
+        lo->type != GGML_TYPE_F32 || !ggml_is_contiguous(lo) || lo->ne[1] > 8 || lo->ne[2] != 1 || lo->ne[3] != 1 ||
+        mm->type != GGML_TYPE_F32 || ggml_node_get_use_count(cgraph, i) != 1) {
+        return -1;
+    }
+    for (int j = i + 1; j < cgraph->n_nodes && j <= i + 6; ++j) {
+        const ggml_tensor * n = cgraph->nodes[j];
+        if (n->op == GGML_OP_DSV4_HC_PRE) {
+            const ggml_tensor * gate = n->src[1];
+            const ggml_tensor * x    = n->src[0];
+            const bool gate_is_mm = gate == mm || (gate->op == GGML_OP_RESHAPE && gate->src[0] == mm);
+            if (!gate_is_mm || ggml_get_op_params_i32(n, 1) == 0 || n->type != GGML_TYPE_F32 ||
+                x->type != GGML_TYPE_F32 || x->ne[1] != 4 || x->ne[0] * 4 != mm->ne[0] || x->ne[2] != lo->ne[1] ||
+                x->nb[0] != sizeof(float) || n->nb[0] != sizeof(float)) {
+                return -1;
+            }
+            if (gate != mm) {
+                // the reshape must feed only this node
+                bool ok = false;
+                for (int k = i + 1; k < j; ++k) {
+                    if (cgraph->nodes[k] == gate) {
+                        ok = ggml_node_get_use_count(cgraph, k) == 1;
+                    }
+                }
+                if (!ok) {
+                    return -1;
+                }
+            }
+            return j;
+        }
+        if (!ggml_vk_is_noop_view(n)) {
+            return -1;
+        }
+    }
+    return -1;
+}
+
+// hc54b: SCALE(no bias) -> SILU -> w_up MUL_MAT (as above). Returns the DSV4_HC_PRE index and sets *mm_idx, or -1.
+static int ggml_vk_match_hc_up_pre_silu(const struct ggml_cgraph * cgraph, int i, int * mm_idx) {
+    static const bool disabled = getenv("GGML_VK_DISABLE_HC_UP_SILU") != nullptr;
+    const ggml_tensor * sc = cgraph->nodes[i];
+    if (disabled || sc->op != GGML_OP_SCALE || ggml_get_op_params_f32(sc, 1) != 0.0f || ggml_get_op_params_f32(sc, 0) == 0.0f ||
+        sc->type != GGML_TYPE_F32 || sc->src[0]->type != GGML_TYPE_F32 || !ggml_is_contiguous_rows(sc->src[0]) ||
+        sc->src[0]->nb[0] != sizeof(float) || ggml_node_get_use_count(cgraph, i) != 1) {
+        return -1;
+    }
+    int j = i + 1;
+    while (j < cgraph->n_nodes && j <= i + 4 && ggml_vk_is_noop_view(cgraph->nodes[j])) { ++j; }
+    if (j >= cgraph->n_nodes || cgraph->nodes[j]->op != GGML_OP_UNARY || ggml_get_unary_op(cgraph->nodes[j]) != GGML_UNARY_OP_SILU ||
+        cgraph->nodes[j]->src[0] != sc || ggml_node_get_use_count(cgraph, j) != 1) {
+        return -1;
+    }
+    const ggml_tensor * silu = cgraph->nodes[j];
+    int k = j + 1;
+    while (k < cgraph->n_nodes && k <= j + 4 && ggml_vk_is_noop_view(cgraph->nodes[k])) { ++k; }
+    if (k >= cgraph->n_nodes || cgraph->nodes[k]->op != GGML_OP_MUL_MAT || cgraph->nodes[k]->src[1] != silu) {
+        return -1;
+    }
+    // the kernel indexes lo rows with the token stride only: the raw input must be dense per row
+    if (sc->src[0]->ne[0] != 256 || sc->src[0]->ne[2] != 1 || sc->src[0]->ne[3] != 1) {
+        return -1;
+    }
+    const int d = ggml_vk_match_hc_up_pre(cgraph, k);
+    if (d < 0) {
+        return -1;
+    }
+    *mm_idx = k;
+    return d;
+}
+
 bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx, std::initializer_list<enum ggml_op> ops) {
     if (ops.size() == 2 && ops.begin()[0] == GGML_OP_UNARY && ops.begin()[1] == GGML_OP_MUL) {
         return ggml_vk_can_fuse_unary_mul_pair(cgraph, node_idx);
@@ -17111,6 +17233,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->fused_topk_moe_scale = false;
         ctx->fused_topk_qsa = false;
         ctx->fused_hc_post_gate = false;
+        ctx->fused_hc_up_pre = false;
         ctx->fused_scale_silu = false;
         ctx->fused_l2_clip = false;
         ctx->fused_ablate = false;
@@ -17177,6 +17300,18 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 op_srcs_fused_elementwise[0] = true;
                 op_srcs_fused_elementwise[1] = false;
                 op_srcs_fused_elementwise[2] = false;
+            } else if (int hc_mm = 0, hc_sj = ggml_vk_match_hc_up_pre_silu(cgraph, i, &hc_mm); hc_sj > i) {
+                ctx->num_additional_fused_ops = hc_sj - i;
+                ctx->fused_hc_up_pre = true;
+                ctx->fused_hc_up_mm_off = hc_mm - i;
+                fusion_string = "HC_UP_PRE_SILU";
+                std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
+            } else if (int hc_j = ggml_vk_match_hc_up_pre(cgraph, i); hc_j > i) {
+                ctx->num_additional_fused_ops = hc_j - i;
+                ctx->fused_hc_up_pre = true;
+                ctx->fused_hc_up_mm_off = 0;
+                fusion_string = "HC_UP_PRE";
+                std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
             } else if (ggml_vk_can_fuse(ctx, cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_ADD })) {
                 ctx->num_additional_fused_ops = 2;
                 fusion_string = "MUL_MAT_ADD_ADD";
@@ -17492,6 +17627,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_topk_moe_scale = false;
                 ctx->fused_topk_qsa = false;
                 ctx->fused_hc_post_gate = false;
+                ctx->fused_hc_up_pre = false;
         ctx->fused_scale_silu = false;
                 ctx->fused_l2_clip = false;
                 ctx->fused_ablate = false;

@@ -1067,6 +1067,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_dsv4_hc_comb_f32;
     vk_pipeline pipeline_dsv4_hc_pre_f32;
     vk_pipeline pipeline_dsv4_hc_pre_gated_f32;
+    vk_pipeline pipeline_hc_up_pre_q4k;
     vk_pipeline pipeline_dsv4_hc_post_f32;
     vk_pipeline pipeline_l2_clip_f32;
     vk_pipeline pipeline_ablate_f32;
@@ -1460,6 +1461,8 @@ struct ggml_backend_vk_context {
     // QSA indexer gather+add+top_k fused into one radix-select
     bool fused_topk_qsa {};
     bool fused_hc_post_gate {};
+    bool fused_hc_up_pre {};
+    int  fused_hc_up_mm_off {};   // offset of the w_up MUL_MAT from the fusion start (SCALE when the SILU producer is fused)
     bool fused_scale_silu {};
     bool fused_l2_clip {};
     bool fused_ablate {};

@@ -5060,6 +5060,49 @@ struct test_dsv4_hc_pre : public test_dsv4_hc {
     }
 };
 
+// hc54: Qwen4 hc_mix up projection + gated stream mean, the Vulkan HC_UP_PRE fusion
+struct test_hc_up_pre : public test_case {
+    const int64_t n_embd;
+    const int64_t n_tokens;
+    const bool    silu;   // lo = silu(scale * raw), the HC_UP_PRE_SILU fusion
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "HC_UP_PRE";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR3(n_embd, n_tokens, silu);
+    }
+
+    double max_nmse_err() override {
+        return getenv("HC_TEST_STRICT") ? 1e-12 : 5e-4;
+    }
+
+    test_hc_up_pre(int64_t n_embd = 2048, int64_t n_tokens = 1, bool silu = false)
+        : n_embd(n_embd), n_tokens(n_tokens), silu(silu) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * w  = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, 256, 4 * n_embd);
+        ggml_set_name(w, "w_up");
+        ggml_tensor * lo = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, n_tokens);
+        ggml_set_name(lo, "lo");
+        ggml_tensor * x  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, 4, n_tokens);
+        ggml_set_name(x, "x");
+
+        if (silu) {
+            lo = ggml_silu(ctx, ggml_scale(ctx, lo, 0.25f));
+        }
+        ggml_tensor * gate = ggml_mul_mat(ctx, w, lo);
+        gate = ggml_reshape_3d(ctx, gate, n_embd, 4, n_tokens);
+        ggml_tensor * out = ggml_dsv4_hc_pre_gated(ctx, x, gate, 0.25f);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 struct test_dsv4_hc_post : public test_dsv4_hc {
     const int64_t n_embd;
     const int64_t n_tokens;
@@ -11197,6 +11240,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
 
     test_cases.emplace_back(new test_dsv4_hc_pre(1, 4, 1));
+    for (int64_t nt : {1, 2, 3, 8}) {
+        for (bool silu : {false, true}) {
+            test_cases.emplace_back(new test_hc_up_pre(2048, nt, silu));
+            test_cases.emplace_back(new test_hc_up_pre(31, nt, silu));
+        }
+    }
     test_cases.emplace_back(new test_dsv4_hc_pre(31, 4, 17));
     test_cases.emplace_back(new test_dsv4_hc_pre(128, 4, 257));
     test_cases.emplace_back(new test_dsv4_hc_pre(4096, 4, 21));
@@ -14259,6 +14308,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 // Test cases for performance evaluation: should be representative of real-world use cases
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+
+    test_cases.emplace_back(new test_hc_up_pre(2048, 1));
+    test_cases.emplace_back(new test_hc_up_pre(2048, 2));
+    // hc53: Qwen4-35B-A3B decode (n=1) mat-vec shapes that run far below bandwidth on RDNA2
+    for (auto [t, m, k] : std::vector<std::tuple<ggml_type, int64_t, int64_t>>{
+            {GGML_TYPE_Q4_K, 8192, 256}, {GGML_TYPE_Q5_K, 512, 2048}, {GGML_TYPE_Q5_K, 2048, 512},
+            {GGML_TYPE_Q8_0, 260, 8192}, {GGML_TYPE_Q4_K, 12288, 2048}}) {
+        test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, m, 1, k, {1, 1}, {1, 1}));
+    }
 
     // Inkling-2-Mini decode: depth attention and loop controller ops, one token
     for (int64_t K1 : {2, 5, 8}) {

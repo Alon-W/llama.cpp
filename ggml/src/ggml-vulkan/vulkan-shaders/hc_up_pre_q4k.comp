@@ -1,0 +1,141 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+
+// hc54: fused hyper-connection up projection + gated stream mean (Qwen4 hc_mix), for small batches.
+// Replaces MUL_MAT(w_up q4_K [256 -> hc*n_embd], lo) -> RESHAPE -> DSV4_HC_PRE(gated):
+//
+//   gate[e, c, t] = dot(w_up row (c*n_embd + e), lo[:, t])        (one q4_K block per row: k == 256)
+//   dst[e, t]     = scale * sum_c x[e, c, t] * sigmoid(gate[e, c, t])
+//
+// One workgroup = 16 output dims x 4 streams = 64 rows; 4 threads per row, one 64-value chunk each (coalesced 128 B per row). The stream sum keeps
+// dsv4_hc_pre.comp's fma order so the epilogue matches it exactly.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter
+{
+    uint n_embd;
+    uint n_tokens;
+    uint nb_b1;      // lo token stride (elements)
+    uint nbx1;       // x stream stride (elements)
+    uint nbx2;       // x token stride (elements)
+    uint nbd1;       // dst token stride (elements)
+    uint a_offset;   // weights offset (uints)
+    uint b_offset;
+    uint x_offset;
+    uint d_offset;
+    float scale;
+    float silu_scale;   // != 0: lo = silu(silu_scale * b) (fused SCALE -> SILU producer)
+};
+
+layout(binding = 0, std430) readonly  buffer A { uint  data_a[]; };
+layout(binding = 1, std430) readonly  buffer B { float data_b[]; };
+layout(binding = 2, std430) readonly  buffer X { float data_x[]; };
+layout(binding = 3, std430) writeonly buffer D { float data_d[]; };
+
+const uint HC  = 4;
+const uint EPW = 16;          // output dims per workgroup
+const uint QK  = 256;
+const uint BLOCK_UINTS = 36;  // block_q4_K: d, dmin (f16 x2) + 12 scale bytes + 128 quant bytes = 144 B
+
+shared float sb[QK];
+shared float sbsum[8];
+shared float part[256];
+shared float sx[64];
+shared float sw[64];
+
+uint sbyte(const uint s0, const uint s1, const uint s2, const uint k) {
+    const uint w = k < 4 ? s0 : (k < 8 ? s1 : s2);
+    return (w >> (8 * (k & 3))) & 0xFFu;
+}
+
+// ggml get_scale_min_k4
+void scale_min(const uint s0, const uint s1, const uint s2, const uint j, out float sc, out float mn) {
+    if (j < 4) {
+        sc = float(sbyte(s0, s1, s2, j) & 63u);
+        mn = float(sbyte(s0, s1, s2, j + 4) & 63u);
+    } else {
+        sc = float((sbyte(s0, s1, s2, j + 4) & 0xFu) | ((sbyte(s0, s1, s2, j - 4) >> 6) << 4));
+        mn = float((sbyte(s0, s1, s2, j + 4) >>  4) | ((sbyte(s0, s1, s2, j)     >> 6) << 4));
+    }
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint it  = gl_WorkGroupID.y;
+
+    float bv = data_b[b_offset + it * nb_b1 + tid];
+    if (silu_scale != 0.0f) {
+        bv = silu_scale * bv;
+        bv = bv / (1.0f + exp(-bv));
+    }
+    sb[tid] = bv;
+    barrier();
+    if (tid < 8) {
+        float s = 0.0f;
+        [[unroll]] for (uint l = 0; l < 32; ++l) {
+            s += sb[tid * 32 + l];
+        }
+        sbsum[tid] = s;
+    }
+    barrier();
+
+    const uint r     = tid / 4;      // row in workgroup
+    const uint j     = tid % 4;      // 64-value chunk of the row
+    const uint e_loc = r % EPW;
+    const uint c     = r / EPW;
+    const uint e     = gl_WorkGroupID.x * EPW + e_loc;
+
+    float acc = 0.0f;
+    if (e < n_embd) {
+        const uint base = a_offset + (c * n_embd + e) * BLOCK_UINTS;
+        const vec2 dm = unpackHalf2x16(data_a[base]);
+        const uint s0 = data_a[base + 1];
+        const uint s1 = data_a[base + 2];
+        const uint s2 = data_a[base + 3];
+
+        float sum_lo = 0.0f;
+        float sum_hi = 0.0f;
+        [[unroll]] for (uint w = 0; w < 8; ++w) {
+            const uint q = data_a[base + 4 + 8 * j + w];
+            [[unroll]] for (uint b = 0; b < 4; ++b) {
+                const uint l  = 4 * w + b;
+                const uint qb = (q >> (8 * b)) & 0xFFu;
+                sum_lo = fma(float(qb & 0xFu), sb[j * 64 + l],      sum_lo);
+                sum_hi = fma(float(qb >> 4),   sb[j * 64 + 32 + l], sum_hi);
+            }
+        }
+        float sc_lo, mn_lo, sc_hi, mn_hi;
+        scale_min(s0, s1, s2, 2 * j,     sc_lo, mn_lo);
+        scale_min(s0, s1, s2, 2 * j + 1, sc_hi, mn_hi);
+        acc  = dm.x * sc_lo * sum_lo - dm.y * mn_lo * sbsum[2 * j];
+        acc += dm.x * sc_hi * sum_hi - dm.y * mn_hi * sbsum[2 * j + 1];
+    }
+    part[tid] = acc;
+    barrier();
+
+    if (j == 0) {
+        float xv = 0.0f;
+        float wv = 0.0f;
+        if (e < n_embd) {
+            const float g = ((part[tid] + part[tid + 1]) + part[tid + 2]) + part[tid + 3];
+            wv = 1.0f / (1.0f + exp(-g));
+            xv = data_x[x_offset + e + c * nbx1 + it * nbx2];
+        }
+        sx[r] = xv;
+        sw[r] = wv;
+    }
+    barrier();
+
+    if (tid < EPW) {
+        const uint eo = gl_WorkGroupID.x * EPW + tid;
+        if (eo < n_embd) {
+            float result = 0.0f;
+            [[unroll]] for (uint ih = 0; ih < HC; ++ih) {
+                result = fma(sx[tid + EPW * ih], sw[tid + EPW * ih], result);
+            }
+            data_d[d_offset + eo + it * nbd1] = scale * result;
+        }
+    }
+}
