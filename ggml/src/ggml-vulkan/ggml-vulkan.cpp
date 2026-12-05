@@ -9194,7 +9194,11 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
     uint64_t x_buf_offset = 0;
     vk_buffer d_Y;
     uint64_t y_buf_offset = 0;
-    if (!src0_uma) {
+    if (ctx->pf_src0 == src0) {
+        // hc57: this expert tensor was prefetched from host GTT into the VRAM staging ring
+        d_Qx = ctx->pf_staging;
+        qx_buf_offset = ctx->pf_src0_off;
+    } else if (!src0_uma) {
         d_Qx = src0_buf_ctx->dev_buffer;
         qx_buf_offset = vk_tensor_offset(src0) + src0->view_offs;
         GGML_ASSERT(d_Qx != nullptr);
@@ -15102,6 +15106,9 @@ void ggml_vk_graph_cleanup(ggml_backend_vk_context * ctx) {
     if (ctx->device->async_use_transfer_queue) {
         ggml_vk_command_pool_cleanup(ctx->device, ctx->transfer_cmd_pool);
     }
+    if (ctx->pf_init) {
+        ggml_vk_command_pool_cleanup(ctx->device, ctx->pf_cmd_pool);
+    }
 
     ctx->binary_semaphore_idx = 0;
 
@@ -17075,6 +17082,74 @@ static int32_t find_first_set(uint32_t x) {
     return ret;
 }
 
+// hc57: a MUL_MAT_ID whose experts live in host GTT (LLAMA_GTT_TENSOR_REGEX) and that reads (almost) all of them
+static bool ggml_vk_pf_candidate(const ggml_tensor * node) {
+    if (node->op != GGML_OP_MUL_MAT_ID) {
+        return false;
+    }
+    const ggml_tensor * w = node->src[0];
+    if (!w->buffer || !ggml_backend_buffer_is_vk(w->buffer) || w->view_src || node->src[1]->ne[2] < 64) {
+        return false;
+    }
+    const vk_buffer & b = ((ggml_backend_vk_buffer_context *) w->buffer->context)->dev_buffer;
+    return b && (b->memory_property_flags & vk::MemoryPropertyFlagBits::eHostVisible) &&
+           !(b->memory_property_flags & vk::MemoryPropertyFlagBits::eDeviceLocal);
+}
+
+static bool ggml_vk_pf_setup(ggml_backend_vk_context * ctx, size_t slot_bytes) {
+    if (ctx->pf_disabled) {
+        return false;
+    }
+    if (!ctx->pf_init) {
+        if (ctx->device->single_queue) {
+            ctx->pf_disabled = true;
+            return false;
+        }
+        ctx->pf_cmd_pool.init(ctx->device, ctx->device->transfer_queue.get());
+        vk::SemaphoreTypeCreateInfo tci{ vk::SemaphoreType::eTimeline, 0 };
+        vk::SemaphoreCreateInfo ci{};
+        ci.setPNext(&tci);
+        ctx->pf_xfer_sem = ctx->device->device.createSemaphore(ci);
+        ctx->pf_comp_sem = ctx->device->device.createSemaphore(ci);
+        ctx->pf_init = true;
+    }
+    if (ctx->pf_slot_size < slot_bytes) {
+        // never resize while a previous graph may still read the ring
+        if (ctx->pf_staging) {
+            ctx->device->device.waitIdle();
+        }
+        ctx->pf_staging.reset();
+        try {
+            ctx->pf_staging = ggml_vk_create_buffer_device(ctx->device, 3 * slot_bytes);
+        } catch (const std::exception & e) {
+            GGML_LOG_WARN("ggml_vulkan: GTT prefetch staging (%zu MiB) not allocated, prefetch off: %s\n", (3 * slot_bytes) >> 20, e.what());
+            ctx->pf_disabled = true;
+            ctx->pf_slot_size = 0;
+            return false;
+        }
+        ctx->pf_slot_size = slot_bytes;
+        GGML_LOG_INFO("ggml_vulkan: GTT prefetch staging ring 3 x %zu MiB\n", slot_bytes >> 20);
+    }
+    return true;
+}
+
+// copy the experts of pf node k into slot k % 3 once the slot's last reader is done
+static void ggml_vk_pf_issue(ggml_backend_vk_context * ctx, const ggml_tensor * w, int k, uint64_t * xfer_val) {
+    const int slot = k % 3;
+    vk_context cctx = ggml_vk_create_context(ctx, ctx->pf_cmd_pool);
+    ggml_vk_ctx_begin(ctx->device, cctx);
+    vk_buffer src = ((ggml_backend_vk_buffer_context *) w->buffer->context)->dev_buffer;
+    ggml_vk_buffer_copy_async(cctx, ctx->pf_staging, slot * ctx->pf_slot_size, src, vk_tensor_offset(w) + w->view_offs, ggml_nbytes(w));
+    ggml_vk_ctx_end(cctx);
+    if (ctx->pf_slot_free[slot]) {
+        cctx->seqs.back().back().wait_semaphores.push_back({ ctx->pf_comp_sem, ctx->pf_slot_free[slot] });
+    }
+    *xfer_val = ++ctx->pf_xfer_val;
+    cctx->seqs.back().back().signal_semaphores.push_back({ ctx->pf_xfer_sem, *xfer_val });
+
+    ggml_vk_submit(cctx, {});
+}
+
 static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     VK_LOG_DEBUG("ggml_backend_vk_graph_compute(" << cgraph->n_nodes << " nodes)");
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
@@ -17205,6 +17280,29 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         submit_count++;
     };
 
+    // hc57: prefill prefetch plan (GGML_VK_GTT_PREFETCH): stage host-GTT expert tensors through a 3-slot VRAM ring.
+    // Only a win with a DMA transfer queue (RADV_EXPERIMENTAL=transfer_queue): copies on an async compute queue steal CUs from MMQ.
+    static const bool pf_env = getenv("GGML_VK_GTT_PREFETCH") != nullptr;
+    std::vector<int> pf_nodes;
+    std::vector<uint64_t> pf_xfer;
+    size_t pf_next = 0;
+    if (pf_env) {
+        size_t slot = 0;
+        for (int n = 0; n < cgraph->n_nodes - 1; ++n) {
+            if (ggml_vk_pf_candidate(cgraph->nodes[n])) {
+                pf_nodes.push_back(n);
+                slot = std::max(slot, ggml_nbytes(cgraph->nodes[n]->src[0]));
+            }
+        }
+        if (!pf_nodes.empty() && !ggml_vk_pf_setup(ctx, GGML_PAD(slot, 256))) {
+            pf_nodes.clear();
+        }
+        pf_xfer.resize(pf_nodes.size());
+        for (size_t k = 0; k < std::min<size_t>(3, pf_nodes.size()); ++k) {
+            ggml_vk_pf_issue(ctx, cgraph->nodes[pf_nodes[k]]->src[0], (int) k, &pf_xfer[k]);
+        }
+    }
+
     for (int i = 0; i < cgraph->n_nodes; i++) {
         if (first_node_in_batch) {
             submit_node_idx = i;
@@ -17226,6 +17324,34 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             }
 
             batch_flops += node_flops;
+        }
+
+        // hc57: a staged MUL_MAT_ID starts its own submission, which waits for its staging copy
+        bool pf_this = false;
+        int  pf_k = -1;
+        while (pf_next < pf_nodes.size() && pf_nodes[pf_next] < i) {
+            // folded into an earlier fusion: its slot was never read, keep the copy chain moving
+            if (pf_next + 3 < pf_nodes.size()) {
+                ggml_vk_pf_issue(ctx, cgraph->nodes[pf_nodes[pf_next + 3]]->src[0], (int) pf_next + 3, &pf_xfer[pf_next + 3]);
+            }
+            pf_next++;
+        }
+        if (pf_next < pf_nodes.size() && pf_nodes[pf_next] == i) {
+            pf_this = true;
+            pf_k = (int) pf_next;
+            if (submitted_nodes > 0) {
+                vk_context flush_ctx = ggml_vk_get_compute_ctx(ctx);
+                ggml_vk_ctx_end(flush_ctx);
+                flush_ctx->exit_tensor_idx = -1;
+                ctx->compute_ctx.reset();
+                ggml_vk_compute_forward(ctx, cgraph, cgraph->nodes[submit_node_idx], submit_node_idx, false);
+                submit_after(submit_node_idx, i - 1);
+                submit_node_idx = i;
+            }
+            vk_context pf_ctx = ggml_vk_get_compute_ctx(ctx);
+            pf_ctx->s->wait_semaphores.push_back({ ctx->pf_xfer_sem, pf_xfer[pf_k] });
+            ctx->pf_src0 = cgraph->nodes[i]->src[0];
+            ctx->pf_src0_off = (size_t) (pf_k % 3) * ctx->pf_slot_size;
         }
 
         // op_srcs_fused_elementwise indicates whether an op's srcs all contribute to
@@ -17655,6 +17781,9 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                       (i + ctx->num_additional_fused_ops >= last_node) ||
                       (almost_ready && !ctx->almost_ready_fence_pending);
 
+        if (pf_this) {
+            submit = false; // submitted below with the slot-free signal
+        }
         bool enqueued = ggml_vk_build_graph(ctx, cgraph, i, cgraph->nodes[submit_node_idx], submit_node_idx, i + ctx->num_additional_fused_ops >= last_node, almost_ready, submit);
 
         if (vk_perf_logger_enabled && enqueued) {
@@ -17694,6 +17823,24 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
 
         if (submit && enqueued) {
             submit_after(submit_node_idx, i + (int)ctx->num_additional_fused_ops);
+        }
+        if (pf_this) {
+            ctx->pf_src0 = nullptr;
+            if (enqueued && !ctx->compute_ctx.expired()) {
+                vk_context pf_ctx = ctx->compute_ctx.lock();
+                ggml_vk_ctx_end(pf_ctx);
+                const uint64_t v = ++ctx->pf_comp_val;
+                pf_ctx->seqs.back().back().signal_semaphores.push_back({ ctx->pf_comp_sem, v });
+                ctx->pf_slot_free[pf_k % 3] = v;
+                pf_ctx->exit_tensor_idx = -1;
+                ctx->compute_ctx.reset();
+                ggml_vk_compute_forward(ctx, cgraph, cgraph->nodes[submit_node_idx], submit_node_idx, false);
+                submit_after(submit_node_idx, i + (int)ctx->num_additional_fused_ops);
+            }
+            pf_next = (size_t) pf_k + 1;
+            if ((size_t) pf_k + 3 < pf_nodes.size()) {
+                ggml_vk_pf_issue(ctx, cgraph->nodes[pf_nodes[pf_k + 3]]->src[0], pf_k + 3, &pf_xfer[pf_k + 3]);
+            }
         }
         i += ctx->num_additional_fused_ops;
         ctx->num_additional_fused_ops = 0;

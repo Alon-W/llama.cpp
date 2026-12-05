@@ -1450,6 +1450,20 @@ struct ggml_backend_vk_context {
     vk_command_pool compute_cmd_pool;
     vk_command_pool transfer_cmd_pool;
 
+    // hc57: prefill prefetch of host-GTT MUL_MAT_ID experts into a VRAM staging ring on the transfer queue
+    bool pf_init {};
+    bool pf_disabled {};
+    vk_command_pool pf_cmd_pool;
+    vk::Semaphore pf_xfer_sem;           // signaled by each staging copy
+    vk::Semaphore pf_comp_sem;           // signaled after each staged MUL_MAT_ID (slot free)
+    uint64_t pf_xfer_val {};
+    uint64_t pf_comp_val {};
+    vk_buffer pf_staging;
+    size_t pf_slot_size {};
+    uint64_t pf_slot_free[3] {};         // pf_comp_sem value after the last reader of each slot
+    const ggml_tensor * pf_src0 {};      // MUL_MAT_ID src0 redirected to staging for the node being recorded
+    size_t pf_src0_off {};
+
     // number of additional consecutive nodes that are being fused with the
     // node currently being processed
     int num_additional_fused_ops {};
