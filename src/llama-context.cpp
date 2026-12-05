@@ -816,6 +816,12 @@ void llama_context::sched_reserve() {
         res->set_max_nodes(max_nodes);
         res->reset();
     }
+    for (auto & res : gf_res_prev_alt) {
+        if (res) {
+            res->set_max_nodes(max_nodes);
+        }
+    }
+    reset_graph_results_alt();
 
     // free the old compute buffers before reserving new ones: a grow-in-place realloc can have both alive at once,
     // and on a nearly full card the driver then evicts other buffers (KV) to system memory
@@ -1068,6 +1074,7 @@ bool llama_context::memory_update(bool optimize) {
             res->reset();
         }
         gf_res_prev_active = nullptr;
+        reset_graph_results_alt();
 
         if (!mctx->apply()) {
             LLAMA_LOG_ERROR("%s: failed to apply memory update\n", __func__);
@@ -2176,6 +2183,13 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 }
 
 int llama_context::decode(const llama_batch_ext & batch_inp) {
+    // hc59: 1-token MTP draft decodes run on the alternate scheduler so both MTP graphs stay reusable
+    static const bool dual_env = getenv("LLAMA_MTP_DUAL_SCHED") != nullptr;
+    struct dual_guard {
+        llama_context * c; bool on;
+        dual_guard(llama_context * c_, bool on_) : c(c_), on(on_) { if (on) { c->dual_sched_swap(); } }
+        ~dual_guard() { if (on) { c->dual_sched_swap(); } }
+    } dual(this, dual_env && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && batch_inp.tokens.size() == 1 && memory);
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);
@@ -2963,6 +2977,35 @@ llm_graph_result * llama_context::get_gf_res_reserve() const {
     return static_cast<llm_graph_result *>(gf_res_reserve.get());
 }
 
+void llama_context::reset_graph_results_alt() {
+    for (auto & res : gf_res_prev_alt) {
+        if (res) {
+            res->reset();
+        }
+    }
+    gf_res_prev_active_alt = nullptr;
+    if (sched_alt) {
+        ggml_backend_sched_reset(sched_alt.get());
+    }
+}
+
+// swap the primary scheduler/graph slots with the alternates (lazily created on first use)
+void llama_context::dual_sched_swap() {
+    if (!sched_alt) {
+        sched_alt.reset(ggml_backend_sched_new(
+                backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), graph_max_nodes(), false, sched_params_cur.op_offload));
+        ggml_backend_sched_set_copy_callback(sched_alt.get(), sched_copy_experts, this);
+        ggml_backend_sched_set_realloc_callback(sched_alt.get(), sched_graph_realloc, this);
+        for (auto & res : gf_res_prev_alt) {
+            res = std::make_unique<llm_graph_result>(graph_max_nodes());
+        }
+    }
+    std::swap(sched, sched_alt);
+    std::swap(gf_res_prev, gf_res_prev_alt);
+    std::swap(gf_res_prev_active, gf_res_prev_active_alt);
+    dual_sched_swapped = !dual_sched_swapped;
+}
+
 llm_graph_result * llama_context::get_gf_res_prev() {
     return gf_res_prev[n_outputs > 0].get();
 }
@@ -3041,6 +3084,7 @@ ggml_cgraph * llama_context::graph_reserve(
         res->reset();
     }
     gf_res_prev_active = nullptr;
+    reset_graph_results_alt();
 
     // store the n_outputs as it is, and restore it afterwards
     // TODO: not sure if needed, might simplify in the future by removing this
