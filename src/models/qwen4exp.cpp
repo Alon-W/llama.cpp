@@ -1057,6 +1057,28 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = mctx_cur->get_v(ctx0, il);
 
+    // hc62: with the tier-2 KV in host GTT, a prefill ubatch's sparse FA re-reads the selected rows over PCIe
+    // once per 4-token group. Copy the layer's K (n_kv <= LLAMA_QSA_KV_STAGE_K) and V (n_kv <= LLAMA_QSA_KV_STAGE)
+    // into VRAM once per ubatch instead. The caps bound the extra compute buffer (K+V at 96K ~ 107 MiB).
+    static const int64_t stage_v_max = []() {
+        const char * env = std::getenv("LLAMA_QSA_KV_STAGE");
+        return env ? std::atoll(env) : 0;
+    }();
+    static const int64_t stage_k_max = []() {
+        const char * env = std::getenv("LLAMA_QSA_KV_STAGE_K");
+        return env ? std::atoll(env) : stage_v_max;
+    }();
+    if (sel->type == GGML_TYPE_I32 && q->ne[2] >= 16 && k->ne[3] == 1 && ggml_is_contiguous(k) && ggml_is_contiguous(v)) {
+        if (k->ne[2] <= stage_k_max) {
+            k = ggml_cont(ctx0, k);
+            cb(k, "k_stage", il);
+        }
+        if (v->ne[2] <= stage_v_max) {
+            v = ggml_cont(ctx0, v);
+            cb(v, "v_stage", il);
+        }
+    }
+
     // the selection replaces the kq_mask: split it into the streams of the K view
     const int64_t n_stream = k->ne[3];
     GGML_ASSERT((sel->type == GGML_TYPE_I32 ? sel->ne[0] == n_sel : sel->ne[0] == k->ne[2]) && sel->ne[1] % n_stream == 0);
