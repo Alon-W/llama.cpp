@@ -11271,7 +11271,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_dsv4_hc_pre(1, 4, 1));
     for (int64_t nt : {1, 2, 3, 8}) {
         for (bool silu : {false, true}) {
-            for (ggml_type tw : {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K}) {
+            for (ggml_type tw : {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0}) {
                 test_cases.emplace_back(new test_hc_up_pre(2048, nt, silu, tw));
                 test_cases.emplace_back(new test_hc_up_pre(31, nt, silu, tw));
             }

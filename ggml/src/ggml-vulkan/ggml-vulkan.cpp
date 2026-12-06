@@ -4246,6 +4246,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_pre_f32,        "dsv4_hc_pre_f32",        dsv4_hc_pre_f32_len,  dsv4_hc_pre_f32_data,  "main", 3, sizeof(vk_op_dsv4_hc_pre_push_constants),  {256, 1, 1}, { 256, 0 }, 1);
     ggml_vk_create_pipeline(device, device->pipeline_hc_up_pre_q6k,          "hc_up_pre_q6k",          hc_up_pre_q6k_len,    hc_up_pre_q6k_data,    "main", 4, sizeof(vk_op_hc_up_pre_push_constants),    {16, 1, 1},  {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_hc_up_pre_q8_0,         "hc_up_pre_q8_0",         hc_up_pre_q8_0_len,   hc_up_pre_q8_0_data,   "main", 4, sizeof(vk_op_hc_up_pre_push_constants),    {16, 1, 1},  {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_hc_up_pre_q4k,          "hc_up_pre_q4k",          hc_up_pre_q4k_len,    hc_up_pre_q4k_data,    "main", 4, sizeof(vk_op_hc_up_pre_push_constants),    {16, 1, 1},  {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_pre_gated_f32,  "dsv4_hc_pre_gated_f32",  dsv4_hc_pre_f32_len,  dsv4_hc_pre_f32_data,  "main", 3, sizeof(vk_op_dsv4_hc_pre_push_constants),  {256, 1, 1}, { 256, 1 }, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_post_f32,       "dsv4_hc_post_f32",       dsv4_hc_post_f32_len, dsv4_hc_post_f32_data, "main", 5, sizeof(vk_op_dsv4_hc_post_push_constants), {256, 1, 1}, { 256, 1 }, 1);
@@ -8391,12 +8392,15 @@ static void ggml_vk_hc_up_pre(ggml_backend_vk_context * ctx, vk_context& subctx,
     // with the SCALE -> SILU producer fused, read its input and apply silu(scale * x) on load
     const ggml_tensor * lo = silu_scale_node ? silu_scale_node->src[0] : mm->src[1];
     const ggml_tensor * x  = dst->src[0];
-    // q4_K blocks (144 B) are read as uints, q6_K blocks (210 B) as uint16
+    // q4_K blocks (144 B) are read as uints, q6_K (210 B) and q8_0 (34 B) as uint16
     const bool q6 = w->type == GGML_TYPE_Q6_K;
-    vk_pipeline pipeline = q6 ? ctx->device->pipeline_hc_up_pre_q6k : ctx->device->pipeline_hc_up_pre_q4k;
+    const bool q8 = w->type == GGML_TYPE_Q8_0;
+    vk_pipeline pipeline = q8 ? ctx->device->pipeline_hc_up_pre_q8_0
+                         : q6 ? ctx->device->pipeline_hc_up_pre_q6k
+                              : ctx->device->pipeline_hc_up_pre_q4k;
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
 
-    const uint32_t a_unit = q6 ? 2 : 4;
+    const uint32_t a_unit = (q6 || q8) ? 2 : 4;
     const uint32_t a_mis = get_misalign_bytes(ctx, w);
     GGML_ASSERT(a_mis % a_unit == 0);
 
@@ -8417,8 +8421,8 @@ static void ggml_vk_hc_up_pre(ggml_backend_vk_context * ctx, vk_context& subctx,
         ggml_get_op_params_f32(dst, 0),
         silu_scale_node ? ggml_get_op_params_f32(silu_scale_node, 0) : 0.0f,
     };
-    // q6_K: all tokens in one workgroup (weights decoded once per batch); q4_K: one workgroup per token (faster at n=1)
-    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a_buf, b_buf, x_buf, d_buf }, pc, { n_embd, q6 ? 1u : n_tokens, 1 });
+    // q6_K / q8_0: all tokens in one workgroup (weights decoded once per batch); q4_K: one workgroup per token (faster at n=1)
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a_buf, b_buf, x_buf, d_buf }, pc, { n_embd, (q6 || q8) ? 1u : n_tokens, 1 });
 }
 
 // mode 0: a=forget, b=gain, c=cur, d=message; mode 1: a=gate, b=up, p = scales
@@ -16431,7 +16435,7 @@ static int ggml_vk_match_hc_up_pre(const struct ggml_cgraph * cgraph, int i) {
     }
     const ggml_tensor * w  = mm->src[0];
     const ggml_tensor * lo = mm->src[1];
-    if ((w->type != GGML_TYPE_Q4_K && w->type != GGML_TYPE_Q6_K) || w->ne[0] != 256 || w->ne[2] != 1 || w->ne[3] != 1 || !ggml_is_contiguous(w) ||
+    if ((w->type != GGML_TYPE_Q4_K && w->type != GGML_TYPE_Q6_K && w->type != GGML_TYPE_Q8_0) || w->ne[0] != 256 || w->ne[2] != 1 || w->ne[3] != 1 || !ggml_is_contiguous(w) ||
         lo->type != GGML_TYPE_F32 || !ggml_is_contiguous(lo) || lo->ne[1] > 8 || lo->ne[2] != 1 || lo->ne[3] != 1 ||
         mm->type != GGML_TYPE_F32 || ggml_node_get_use_count(cgraph, i) != 1) {
         return -1;
