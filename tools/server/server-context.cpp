@@ -4107,6 +4107,17 @@ private:
                         SLT_TRC(slot, "new prompt, n_ctx_slot = %d, n_keep = %d, task.n_tokens = %d\n",
                                 slot.n_ctx, slot.task->params.n_keep, slot.task->n_tokens());
 
+                        // LLAMA_MTP_PREFILL_WINDOW=W: the MTP draft head only ingests the last ~W prompt tokens (lossless: drafts are verified)
+                        if (spec) {
+                            static const int32_t mtp_window = []() {
+                                const char * env = std::getenv("LLAMA_MTP_PREFILL_WINDOW");
+                                return env ? std::atoi(env) : 0;
+                            }();
+                            const int32_t n_prompt = slot.task->n_tokens();
+                            common_speculative_set_prefill_skip(spec.get(), slot.id,
+                                    mtp_window > 0 && n_prompt > mtp_window ? n_prompt - mtp_window : -1);
+                        }
+
                         // print prompt tokens (for debugging)
                         /*if (1) {
                             // first 16 tokens (avoid flooding logs)

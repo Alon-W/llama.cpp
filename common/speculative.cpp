@@ -208,6 +208,8 @@ struct common_speculative_impl {
 
     virtual bool process(const common_batch & batch) = 0;
 
+    virtual void set_prefill_skip(llama_seq_id /*seq_id*/, llama_pos /*pos_below*/) {}
+
     virtual void draft(common_speculative_draft_params_vec & dparams) = 0;
 
     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
@@ -1820,6 +1822,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     std::vector<int32_t> i_batch_beg;
     std::vector<int32_t> i_batch_end;
 
+    // prefill window: catch-up decodes of batches entirely below skip_below[seq] are skipped (MTP KV holds only the tail)
+    std::vector<llama_pos> skip_below;
+
     // Hidden rows from the most recent target verification batch, grouped by seq.
     // Row 0 corresponds to the sampled token, row N to the Nth accepted draft token.
     std::vector<std::vector<float>> verify_h;
@@ -1906,6 +1911,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         i_last.assign(n_seq, -1);
         i_batch_beg.assign(n_seq, -1);
         i_batch_end.assign(n_seq, -1);
+        skip_below.assign(n_seq, -1);
 
         verify_h.assign(n_seq, {});
         verify_h_rows.assign(n_seq, 0);
@@ -1963,6 +1969,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
     }
 
+    void set_prefill_skip(llama_seq_id seq_id, llama_pos pos_below) override {
+        if (seq_id >= 0 && seq_id < (llama_seq_id) skip_below.size()) {
+            skip_below[seq_id] = pos_below;
+        }
+    }
+
     bool process(const common_batch & batch_in) override {
         if (batch_in.size() <= 0) {
             return true;
@@ -1994,8 +2006,24 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
 
+        // prefill window: skip the catch-up decode when every sequence in the batch lies below its window start;
+        // the carryover row is still taken below, and the draft memory is emptied so the first kept batch may start anywhere
+        bool skip_decode = !is_mem_shared;
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq && skip_decode; ++seq_id) {
+            if (i_batch_end[seq_id] >= 0 && batch_in.tokens[i_batch_end[seq_id]].pos[0] >= skip_below[seq_id]) {
+                skip_decode = false;
+            }
+        }
+        if (skip_decode) {
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                if (i_batch_end[seq_id] >= 0) {
+                    llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
+                }
+            }
+        }
+
         // if kv is shared with target (e.g Gemma4), then we can skip this catch-up decode
-        if (!is_mem_shared) {
+        if (!is_mem_shared && !skip_decode) {
             batch.clear();
 
             // pair each token with the tgt embedding shifted right by one position, and
@@ -3412,6 +3440,16 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
         common_time_meas tm(impl->t_begin_us, !impl->gen_perf);
         impl->begin(seq_id, prompt);
         impl->n_call_begin++;
+    }
+}
+
+void common_speculative_set_prefill_skip(common_speculative * spec, llama_seq_id seq_id, llama_pos pos_below) {
+    if (spec == nullptr) {
+        return;
+    }
+
+    for (auto & impl : spec->impls) {
+        impl->set_prefill_skip(seq_id, pos_below);
     }
 }
 
