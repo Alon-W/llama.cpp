@@ -8097,6 +8097,34 @@ struct test_top_k_inf : public test_top_k {
     }
 };
 
+// qwen4 QSA causal layout: row r of a 512-token ubatch sees pools [0, n - 128 + r/4), the tail is -inf
+struct test_top_k_causal : public test_top_k_inf {
+    test_top_k_causal(std::array<int64_t, 4> ne, int k) : test_top_k_inf(ne, k) {}
+
+    std::string vars() override {
+        return test_top_k::vars() + ",causal=1";
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::random_device rd;
+        std::default_random_engine rng(rd());
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            for (int64_t r = 0; r < ggml_nrows(t); r++) {
+                std::vector<float> data(t->ne[0]);
+                for (int i = 0; i < t->ne[0]; i++) {
+                    data[i] = -1.0f - i;
+                }
+                std::shuffle(data.begin(), data.end(), rng);
+                const int64_t lim = std::max<int64_t>(k, t->ne[0] - 128 + (r % 512) / 4);
+                for (int64_t i = lim; i < t->ne[0]; i++) {
+                    data[i] = -INFINITY;
+                }
+                ggml_backend_tensor_set(t, data.data(), r * t->nb[1], t->ne[0] * sizeof(float));
+            }
+        }
+    }
+};
+
 // qwen4exp QSA indexer top-k fusion: expand per-block scores to cells, add the f16 mask, top-k.
 struct test_topk_qsa : public test_case {
     const int64_t n_blocks;
@@ -13431,6 +13459,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {n, 512, 1, 1}, 512, false));
         test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {n, 512, 1, 1}, 512, true));
         test_cases.emplace_back(new test_top_k_inf({n, 512, 1, 1}, 512));
+    }
+    for (int64_t n : {16384, 16448, 16512, 16640}) {
+        test_cases.emplace_back(new test_top_k_causal({n, 512, 1, 1}, 512));
+    }
+    // qwen4 dense FA (D=256, 2 KV heads, GQA 8, ub 512) across the 128 MiB dequant-KV cap: <=65536 full dequant, above it 3 chunks of 32768
+    for (int64_t kv : {65536, 66048, 98560}) {
+        for (ggml_type t : {GGML_TYPE_Q4_0, GGML_TYPE_Q8_0}) {
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, 512, true, false, 0, 0, GGML_PREC_F32, t, t));
+        }
     }
 
     for (int i = 0; i < 20; ++i) {
