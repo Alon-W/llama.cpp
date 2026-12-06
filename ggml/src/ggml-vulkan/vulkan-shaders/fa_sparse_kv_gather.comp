@@ -1,0 +1,37 @@
+#version 450
+
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0, std430) readonly  buffer KSrc       { uint32_t k_src[];       };
+layout(binding = 1, std430) readonly  buffer VSrc       { uint32_t v_src[];       };
+layout(binding = 2, std430) readonly  buffer UniqueBuf  { uint32_t unique_list[]; };
+layout(binding = 3, std430) readonly  buffer CounterBuf { uint32_t counter[];     };
+layout(binding = 4, std430) writeonly buffer KDst       { uint32_t k_dst[];       };
+layout(binding = 5, std430) writeonly buffer VDst       { uint32_t v_dst[];       };
+
+layout(push_constant) uniform PushConstants {
+    uint stage_cap;
+    uint k_row_u32;
+    uint v_row_u32;
+} p;
+
+void main() {
+    const uint n_unique = min(counter[0], p.stage_cap);
+    const uint tid = gl_LocalInvocationID.x;
+
+    for (uint r = gl_WorkGroupID.x; r < n_unique; r += gl_NumWorkGroups.x) {
+        const uint c  = unique_list[r];
+        const uint ks = c * p.k_row_u32;
+        const uint kd = r * p.k_row_u32;
+        for (uint i = tid; i < p.k_row_u32; i += 128u) {
+            k_dst[kd + i] = k_src[ks + i];
+        }
+        const uint vs = c * p.v_row_u32;
+        const uint vd = r * p.v_row_u32;
+        for (uint i = tid; i < p.v_row_u32; i += 128u) {
+            v_dst[vd + i] = v_src[vs + i];
+        }
+    }
+}

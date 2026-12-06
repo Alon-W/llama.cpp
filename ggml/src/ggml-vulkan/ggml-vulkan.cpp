@@ -3811,6 +3811,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         }
         if (device->properties.limits.maxComputeSharedMemorySize >= 56320) {
             ggml_vk_create_pipeline(device, device->pipeline_fa_sparse_union4, "fa_sparse_union4", fa_sparse_union4_len, fa_sparse_union4_data, "main", 2, 4 * sizeof(uint32_t), {1, 1, 1}, {}, 1, true);
+            ggml_vk_create_pipeline(device, device->pipeline_fa_sparse_kv_mark, "fa_sparse_kv_mark", fa_sparse_kv_mark_len, fa_sparse_kv_mark_data, "main", 4, 4 * sizeof(uint32_t), {1, 1, 1}, {}, 1, true);
+            ggml_vk_create_pipeline(device, device->pipeline_fa_sparse_kv_gather, "fa_sparse_kv_gather", fa_sparse_kv_gather_len, fa_sparse_kv_gather_data, "main", 6, 3 * sizeof(uint32_t), {1, 1, 1}, {}, 1, true);
+            ggml_vk_create_pipeline(device, device->pipeline_fa_sparse_kv_remap, "fa_sparse_kv_remap", fa_sparse_kv_remap_len, fa_sparse_kv_remap_data, "main", 2, 3 * sizeof(uint32_t), {1, 1, 1}, {}, 1, true);
         }
     }
 
@@ -10323,6 +10326,57 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         ctx->prealloc_y_last_tensor_used = nullptr;
     }
 
+    // hc65: Compact sparse-union KV staging into prealloc_x VRAM for host-GTT QSA KV.
+    // Decide and preallocate BEFORE fa_sparse_union4 and descriptor requests so prealloc_x
+    // is allocated once at full compact_kv_max (no mid-prefill regrowths or descriptor invalidation).
+    static const uint32_t compact_kv_max = []() {
+        const char * env = std::getenv("LLAMA_QSA_KV_COMPACT");
+        return env ? (uint32_t)std::max(0, std::atoi(env)) : 0u;
+    }();
+    static const bool compact_kv_force = std::getenv("LLAMA_QSA_KV_COMPACT_FORCE") != nullptr;
+    const bool kv_is_host = !(k_buf.buffer->memory_property_flags & vk::MemoryPropertyFlagBits::eDeviceLocal)
+                         || !(v_buf.buffer->memory_property_flags & vk::MemoryPropertyFlagBits::eDeviceLocal);
+    const bool use_sparse_kv_compact =
+        use_sparse_union4 && !use_dequant_kv && !use_chunked_dequant_kv &&
+        compact_kv_max > 0 && (kv_is_host || compact_kv_force) &&
+        KV > 4096 && nek3 == 1 && nev3 == 1 && nem3 == 1 && nem2 == 1 &&
+        (k->nb[1] % 4) == 0 && (v->nb[1] % 4) == 0 &&
+        k->nb[1] == (size_t)nek2 * k->nb[2] &&
+        v->nb[1] == (size_t)nev2 * v->nb[2] &&
+        ctx->device->pipeline_fa_sparse_kv_mark != nullptr &&
+        ctx->device->pipeline_fa_sparse_kv_gather != nullptr &&
+        ctx->device->pipeline_fa_sparse_kv_remap != nullptr;
+
+    uint32_t compact_stage_cap = 0;
+    uint64_t compact_off_k = 0, compact_off_v = 0, compact_off_remap = 0, compact_off_unique = 0, compact_off_counter = 0;
+    uint64_t compact_k_sz = 0, compact_v_sz = 0, compact_remap_sz = 0, compact_unique_sz = 0;
+    if (use_sparse_kv_compact) {
+        compact_stage_cap = std::min<uint32_t>(KV, compact_kv_max);
+        auto align256 = [](uint64_t x) -> uint64_t { return (x + 255ull) & ~255ull; };
+        const uint32_t alloc_cap   = compact_kv_max;
+        const uint32_t alloc_remap = std::max<uint32_t>(KV, 262144u);
+        compact_k_sz      = (uint64_t)alloc_cap * k->nb[1];
+        compact_v_sz      = (uint64_t)alloc_cap * v->nb[1];
+        compact_remap_sz  = (uint64_t)KV * sizeof(uint32_t);
+        compact_unique_sz = (uint64_t)alloc_cap * sizeof(uint32_t);
+        const uint64_t alloc_remap_sz = (uint64_t)alloc_remap * sizeof(uint32_t);
+
+        compact_off_k       = 0;
+        compact_off_v       = align256(compact_off_k + compact_k_sz);
+        compact_off_remap   = align256(compact_off_v + compact_v_sz);
+        compact_off_unique  = align256(compact_off_remap + alloc_remap_sz);
+        compact_off_counter = align256(compact_off_unique + compact_unique_sz);
+        const uint64_t total_sz = compact_off_counter + 256ull;
+
+        if (ctx->prealloc_size_x < total_sz) {
+            ctx->prealloc_size_x = total_sz;
+            ggml_vk_preallocate_buffers(ctx, subctx);
+        }
+        ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_fa_sparse_kv_mark, 1);
+        ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_fa_sparse_kv_gather, 1);
+        ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_fa_sparse_kv_remap, 1);
+    }
+
     if (use_dequant_kv && !use_chunked_dequant_kv) {
         const uint64_t k_sz = (uint64_t)ggml_nelements(k) * kv_scratch_ts;
         const uint64_t v_sz = (uint64_t)ggml_nelements(v) * kv_scratch_ts;
@@ -10418,6 +10472,49 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                   { mask_buf, sparse_buf }, u4_pc,
                                   { nem1 / 4, nem2, nem3 });
         ggml_vk_sync_buffers(ctx, subctx);
+    }
+
+    if (use_sparse_kv_compact) {
+        if (ctx->prealloc_x_need_sync) {
+            ggml_vk_sync_buffers(ctx, subctx);
+        }
+
+        vk_subbuffer k_dst       = { ctx->prealloc_x, compact_off_k,       compact_k_sz };
+        vk_subbuffer v_dst       = { ctx->prealloc_x, compact_off_v,       compact_v_sz };
+        vk_subbuffer remap_buf   = { ctx->prealloc_x, compact_off_remap,   compact_remap_sz };
+        vk_subbuffer unique_buf  = { ctx->prealloc_x, compact_off_unique,  compact_unique_sz };
+        vk_subbuffer counter_buf = { ctx->prealloc_x, compact_off_counter, 256ull };
+
+        subctx->s->buffer->buf.fillBuffer(ctx->prealloc_x->buffer, compact_off_remap,   compact_remap_sz, 0xFFFFFFFFu);
+        subctx->s->buffer->buf.fillBuffer(ctx->prealloc_x->buffer, compact_off_counter, 4,                0u);
+        ggml_vk_sync_buffers(ctx, subctx);
+
+        const struct { uint32_t n_union_max, kv_len, stage_cap, _pad; } mark_pc = {
+            (uint32_t)(4 * n_kv_max), KV, compact_stage_cap, 0u
+        };
+        ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_fa_sparse_kv_mark,
+                                  { sparse_buf, remap_buf, unique_buf, counter_buf }, mark_pc,
+                                  { nem1 / 4, 1, 1 });
+        ggml_vk_sync_buffers(ctx, subctx);
+
+        const struct { uint32_t stage_cap, k_row_u32, v_row_u32; } gather_pc = {
+            compact_stage_cap, (uint32_t)(k->nb[1] / 4), (uint32_t)(v->nb[1] / 4)
+        };
+        const uint32_t gather_wgs = std::min<uint32_t>(compact_stage_cap, 16384u);
+        ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_fa_sparse_kv_gather,
+                                  { k_buf, v_buf, unique_buf, counter_buf, k_dst, v_dst }, gather_pc,
+                                  { gather_wgs, 1, 1 });
+
+        const struct { uint32_t n_union_max, kv_len, stage_cap; } remap_pc = {
+            (uint32_t)(4 * n_kv_max), KV, compact_stage_cap
+        };
+        ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_fa_sparse_kv_remap,
+                                  { sparse_buf, remap_buf }, remap_pc,
+                                  { nem1 / 4, 1, 1 });
+        ggml_vk_sync_buffers(ctx, subctx);
+
+        k_buf = k_dst;
+        v_buf = v_dst;
     }
 
     if (run_sparse_compact)
@@ -10605,7 +10702,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                     pc, { workgroups_x, workgroups_y, workgroups_z });
     }
 
-    if (use_dequant_kv) {
+    if (use_dequant_kv || use_sparse_kv_compact) {
         ctx->prealloc_x_need_sync = true;
     }
     if (use_mask_opt || use_prealloc_sparse) {

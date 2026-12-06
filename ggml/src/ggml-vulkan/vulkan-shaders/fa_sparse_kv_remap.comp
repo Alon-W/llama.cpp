@@ -1,0 +1,49 @@
+#version 450
+
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0, std430)           buffer SparseBuf { int32_t  data_sparse[]; };
+layout(binding = 1, std430) readonly  buffer RemapBuf  { uint32_t remap[];       };
+
+layout(push_constant) uniform PushConstants {
+    uint n_union_max;
+    uint kv_len;
+    uint stage_cap;
+} p;
+
+shared uint s_done;
+
+void main() {
+    const uint tid  = gl_LocalInvocationID.x;
+    const uint base = gl_WorkGroupID.x * p.n_union_max;
+
+    for (uint off = 0u; off < p.n_union_max; off += 64u) {
+        if (tid == 0u) {
+            s_done = 0u;
+        }
+        barrier();
+
+        const uint i = off + tid;
+        const int raw = (i < p.n_union_max) ? data_sparse[base + i] : -1;
+        if (raw >= 0) {
+            const uint u = uint(raw);
+            const uint kv_col = u & 0x00FFFFFFu;
+            const uint r = (kv_col < p.kv_len) ? remap[kv_col] : 0xFFFFFFFFu;
+            if (r < p.stage_cap) {
+                data_sparse[base + i] = int((u & 0xFF000000u) | r);
+            } else {
+                // Overflow safeguard: tok_mask = 0, col = 0 (masked out, no early-break, no OOB)
+                data_sparse[base + i] = 0;
+            }
+        } else {
+            s_done = 1u;
+        }
+
+        barrier();
+        if (s_done != 0u) {
+            break;
+        }
+    }
+}
