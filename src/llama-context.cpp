@@ -1862,6 +1862,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
+    // hc62: LLAMA_SYNC_UBATCH=1 waits for the previous ubatch's GPU work before this one touches any shared buffers
     auto * res = get_gf_res_prev();
     auto * gf  = res->get_gf();
 
@@ -1871,13 +1872,6 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
-
-        // with pipeline parallelism, the previous graph_compute_async may still be running
-        // on the GPU. we must synchronize before set_inputs to avoid overwriting input tensors
-        // that the previous compute is still reading.
-        if (cparams.pipeline_parallel) {
-            ggml_backend_sched_synchronize(sched.get());
-        }
 
         n_reused++;
     } else {
@@ -1910,6 +1904,14 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     // set the input data for the input tensors
     {
+        // the previous graph_compute_async may still be running (pipeline parallelism, or an async backend such as
+        // Vulkan whose input copies read the pinned host input buffer when the GPU reaches them). writing the inputs
+        // now could change data the previous ubatch has not consumed yet - seen as intermittent garbage on long prefills.
+        static const bool input_sync = []() { const char * env = std::getenv("LLAMA_INPUT_SYNC"); return env == nullptr || std::atoi(env) != 0; }();
+        if (input_sync || cparams.pipeline_parallel) {
+            ggml_backend_sched_synchronize(sched.get());
+        }
+
         //const auto t_start_us = ggml_time_us();
 
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
