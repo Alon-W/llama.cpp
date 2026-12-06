@@ -580,6 +580,11 @@ static void ggml_vk_create_pipeline_func(vk_device& device, vk_pipeline& pipelin
     GGML_ASSERT(parameter_count > 0);
     GGML_ASSERT(parameter_count <= MAX_PARAMETER_COUNT);
     GGML_ASSERT(wg_denoms[0] > 0 && wg_denoms[1] > 0 && wg_denoms[2] > 0); // NOLINT
+    // debug: GGML_VK_COMPILE_LOG prints every (lazy) pipeline compile, to correlate first-use compiles with faults
+    static const bool compile_log = getenv("GGML_VK_COMPILE_LOG") != nullptr;
+    if (compile_log) {
+        std::cerr << "ggml_vk compile: " << pipeline->name << std::endl;
+    }
 
     vk::ShaderModuleCreateInfo shader_module_create_info({}, spv_size, reinterpret_cast<const uint32_t *>(spv_data));
 
@@ -6358,7 +6363,8 @@ void ggml_vk_init(ggml_backend_vk_context * ctx, size_t idx) {
     ctx->binary_semaphore_idx = 0;
     ctx->event_idx = 0;
 
-    ctx->prealloc_size_x = 0;
+    // debug: GGML_VK_PREALLOC_X_MIB pre-sizes prealloc_x so it never regrows mid-graph
+    ctx->prealloc_size_x = getenv("GGML_VK_PREALLOC_X_MIB") ? size_t(atoll(getenv("GGML_VK_PREALLOC_X_MIB"))) << 20 : 0;
     ctx->prealloc_size_y = 0;
     ctx->prealloc_size_split_k = 0;
     // Fixed size of 1KB, for deterministic behavior
