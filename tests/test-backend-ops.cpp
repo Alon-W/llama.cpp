@@ -13418,8 +13418,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_top_k_inf({4096, 2, 1, 1}, k));
         test_cases.emplace_back(new test_top_k_inf({248320, 1, 1, 1}, k));
     }
+    // qwen4 QSA pools across the 64K-cell boundary (n_pool = n_kv/4 passes 16384)
+    for (int64_t kv : {16384, 16385, 16500}) {
+        test_cases.emplace_back(new test_lightning_indexer(128, 4, kv, 512, 1, 1, GGML_TYPE_Q4_0));
+        test_cases.emplace_back(new test_lightning_indexer(128, 4, kv, 512, 1, 1, GGML_TYPE_F32));
+        test_cases.emplace_back(new test_top_k_mask(GGML_TYPE_F16, 4*kv + 3, 4, kv, 512, 3, true, 512, 1, 1, true, true));
+    }
     // a selection of the indexer of sparse attention, with more ties at the threshold than slots
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {1088, 2048, 1, 1}, 512, true));
+    // the qwen4 QSA pool selection just past a power-of-two pass boundary: the last workgroup of each pass is partial
+    for (int64_t n : {8193, 8194, 8700, 16385, 16386, 16500, 16896}) {
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {n, 512, 1, 1}, 512, false));
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {n, 512, 1, 1}, 512, true));
+        test_cases.emplace_back(new test_top_k_inf({n, 512, 1, 1}, 512));
+    }
 
     for (int i = 0; i < 20; ++i) {
         for (int k : {1, 2, 3, 7, 15, 100, 500, 1023, 9999}) {
