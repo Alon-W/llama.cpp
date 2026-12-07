@@ -53,7 +53,11 @@ void transpose4x4_bytes(inout int32_t a, inout int32_t b, inout int32_t c, inout
 
 void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const uint num_rows, const uint col, const uint b_qs_idx) {
 #if defined(HAS_MMVQ_COLS)
-    if (NUM_COLS > 1 && NUM_COLS <= 4) {
+    if (NUM_COLS > 1 && NUM_COLS <= 4
+#ifdef MUL_MAT_ID
+        && has_pair
+#endif
+    ) {
         [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
 #ifdef MUL_MAT_ID
             const uint b_block_idx = col / QUANT_K_Q8_1 + (j == 0u ? b_offset : b_offset_pair);
@@ -305,13 +309,6 @@ void compute_outputs_half_wave(const uint32_t first_row, const uint32_t lane) {
 #endif
 
 void main() {
-#ifdef IQ_SMASK_INIT
-    init_iq_smask(); // barrier comes from init_iq_shmem below
-#endif
-#ifdef NEEDS_INIT_IQ_SHMEM
-    init_iq_shmem(gl_WorkGroupSize);
-#endif
-
 #ifdef MUL_MAT_ID
     has_pair = false;
     b_offset_pair = 0u;
@@ -358,6 +355,12 @@ void main() {
     if (skip_wg) {
         return;
     }
+#endif
+#ifdef IQ_SMASK_INIT
+    init_iq_smask(); // barrier comes from init_iq_shmem below
+#endif
+#ifdef NEEDS_INIT_IQ_SHMEM
+    init_iq_shmem(gl_WorkGroupSize);
 #endif
 
 #ifdef USE_SUBGROUP_ADD_NO_SHMEM
