@@ -55,7 +55,11 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
 #if defined(HAS_MMVQ_COLS)
     if (NUM_COLS > 1 && NUM_COLS <= 4) {
         [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+#ifdef MUL_MAT_ID
+            const uint b_block_idx = col / QUANT_K_Q8_1 + (j == 0u ? b_offset : b_offset_pair);
+#else
             const uint b_block_idx = (j*p.batch_stride_b + col) / QUANT_K_Q8_1 + b_offset;
+#endif
             const uint b_block_idx_outer = b_block_idx / 4;
             const uint b_block_idx_inner = b_block_idx % 4;
             cache_b_ds_cols[j] = vec2(data_b[b_block_idx_outer].ds[b_block_idx_inner]);
@@ -99,6 +103,11 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
     }
 #endif
     [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+#ifdef MUL_MAT_ID
+        if (NUM_COLS == 2 && j == 1) {
+            break;
+        }
+#endif
         // Preload data_b block
         const uint b_block_idx = (j*p.batch_stride_b + col) / QUANT_K_Q8_1 + b_offset;
         const uint b_block_idx_outer = b_block_idx / 4;
@@ -152,6 +161,11 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
     get_offsets(a_offset, b_offset, d_offset);
     a_offset *= QUANT_K / QUANT_K_Q8_1;
     b_offset /= QUANT_K_Q8_1;
+#ifdef MUL_MAT_ID
+    if (NUM_COLS == 2 && !has_pair) {
+        b_offset_pair = b_offset;
+    }
+#endif
 
     FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
 
@@ -209,6 +223,11 @@ void compute_outputs_half_wave(const uint32_t first_row, const uint32_t lane) {
     get_offsets(a_offset, b_offset, d_offset);
     a_offset *= QUANT_K / QUANT_K_Q8_1;
     b_offset /= QUANT_K_Q8_1;
+#ifdef MUL_MAT_ID
+    if (NUM_COLS == 2 && !has_pair) {
+        b_offset_pair = b_offset;
+    }
+#endif
 
     FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
     [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
@@ -230,6 +249,11 @@ void compute_outputs_half_wave(const uint32_t first_row, const uint32_t lane) {
     }
 
     [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+#ifdef MUL_MAT_ID
+        if (NUM_COLS == 2 && j == 1 && !has_pair) {
+            continue;
+        }
+#endif
         [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
             FLOAT_TYPE v = temp[j][n];
             v += subgroupShuffleXor(v, 1);
@@ -242,6 +266,12 @@ void compute_outputs_half_wave(const uint32_t first_row, const uint32_t lane) {
 
     if (lane == 0 && num_rows > 0) {
         [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+#ifdef MUL_MAT_ID
+            if (NUM_COLS == 2 && j == 1 && !has_pair) {
+                continue;
+            }
+            const uint dst_off = (NUM_COLS == 2 && j == 1) ? d_offset_pair : d_offset;
+#endif
             for (uint n = 0; n < num_rows; ++n) {
 #ifdef MUL_MAT_ID
                 if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
@@ -258,6 +288,7 @@ void compute_outputs_half_wave(const uint32_t first_row, const uint32_t lane) {
                 if (expert_skip) {
                     temp[j][n] = FLOAT_TYPE(0);
                 }
+                data_d[dst_off + first_row + n] = D_TYPE(temp[j][n]);
 #else
                 if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
                     temp[j][n] += FLOAT_TYPE(data_fuse0[j*p.batch_stride_d + d_offset + first_row + n]);
@@ -265,8 +296,8 @@ void compute_outputs_half_wave(const uint32_t first_row, const uint32_t lane) {
                 if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS1) != 0) {
                     temp[j][n] += FLOAT_TYPE(data_fuse1[j*p.batch_stride_d + d_offset + first_row + n]);
                 }
-#endif
                 data_d[j*p.batch_stride_d + d_offset + first_row + n] = D_TYPE(temp[j][n]);
+#endif
             }
         }
     }
@@ -279,6 +310,54 @@ void main() {
 #endif
 #ifdef NEEDS_INIT_IQ_SHMEM
     init_iq_shmem(gl_WorkGroupSize);
+#endif
+
+#ifdef MUL_MAT_ID
+    has_pair = false;
+    b_offset_pair = 0u;
+    d_offset_pair = 0u;
+    bool skip_wg = false;
+#if defined(HAS_MMVQ_COLS)
+    if (NUM_COLS == 2) {
+        const uint slot = gl_WorkGroupID.y;
+        const uint tok  = gl_WorkGroupID.z;
+        const int  ex   = data_ids[slot + tok * p.nbi1];
+        if (ex != -1) {
+            if (tok == 1u) {
+                bool first_in_1 = true;
+                for (uint j = 0u; j < slot; ++j) {
+                    if (data_ids[j + p.nbi1] == ex) { first_in_1 = false; break; }
+                }
+                if (first_in_1) {
+                    for (uint j = 0u; j < p.nei0; ++j) {
+                        if (data_ids[j] == ex) {
+                            skip_wg = true;
+                            break;
+                        }
+                    }
+                }
+            } else {
+                bool first_in_0 = true;
+                for (uint j = 0u; j < slot; ++j) {
+                    if (data_ids[j] == ex) { first_in_0 = false; break; }
+                }
+                if (first_in_0) {
+                    for (uint j = 0u; j < p.nei0; ++j) {
+                        if (data_ids[j + p.nbi1] == ex) {
+                            has_pair = true;
+                            b_offset_pair = ((j % p.ne11) * p.stride_b + p.batch_stride_b) / QUANT_K_Q8_1;
+                            d_offset_pair = j * p.stride_d + p.batch_stride_d;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+#endif
+    if (skip_wg) {
+        return;
+    }
 #endif
 
 #ifdef USE_SUBGROUP_ADD_NO_SHMEM
