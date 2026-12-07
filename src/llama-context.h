@@ -459,13 +459,15 @@ private:
 
     llm_graph_result * gf_res_prev_active = nullptr;
 
-    // hc59: MTP draft contexts alternate a catch-up decode (n tokens) and a 1-token draft decode; with one scheduler
-    // neither graph can be reused. LLAMA_MTP_DUAL_SCHED=1 gives the 1-token decodes their own scheduler + graph slots.
-    ggml_backend_sched_ptr sched_alt;
-    std::array<llm_graph_result_ptr, 2> gf_res_prev_alt;
-    llm_graph_result * gf_res_prev_active_alt = nullptr;
-    bool dual_sched_swapped = false;
-    void dual_sched_swap();
+    // hc59/hc83: per-n_tokens small-batch scheduler cache (slots 0..5 for n_tokens = 1..6) so alternating
+    // decode/draft batch sizes (e.g. catch-up n=3 vs draft n=1, or adaptive n_max verify n=2/3/4) never rebuild graphs.
+    struct small_sched_slot {
+        ggml_backend_sched_ptr              sched;
+        std::array<llm_graph_result_ptr, 2> gf_res_prev;
+        llm_graph_result *                  gf_res_prev_active = nullptr;
+    };
+    std::array<small_sched_slot, 6> small_scheds;
+    void small_sched_swap(int slot);
     void reset_graph_results_alt();
 
     // host buffer for the model output (logits and embeddings)

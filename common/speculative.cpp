@@ -1848,6 +1848,34 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     };
     std::vector<std::vector<deferred_entry>> deferred; // [n_seq]
     bool coalesce_en = false;
+    float p_cont = 0.0f;
+
+    static std::string mtp_env_for_model(const llama_model * model, const char * env_name) {
+        const char * e = std::getenv(env_name);
+        if (!e || !*e) { return {}; }
+        std::string s(e);
+        if (s.find('=') == std::string::npos) { return s; }
+        char name_buf[256] = {};
+        if (llama_model_meta_val_str(model, "general.name", name_buf, sizeof(name_buf)) < 0) {
+            return {};
+        }
+        const std::string mname(name_buf);
+        size_t pos = 0;
+        while (pos < s.size()) {
+            size_t next = s.find(',', pos);
+            std::string entry = s.substr(pos, next == std::string::npos ? std::string::npos : next - pos);
+            size_t eq = entry.find('=');
+            if (eq != std::string::npos) {
+                std::string key = entry.substr(0, eq);
+                if (!key.empty() && mname.find(key) != std::string::npos) {
+                    return entry.substr(eq + 1);
+                }
+            }
+            if (next == std::string::npos) { break; }
+            pos = next + 1;
+        }
+        return {};
+    }
 
     bool flush_deferred() {
         bool any = false;
@@ -1930,6 +1958,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         llama_set_embeddings_nextn(ctx_tgt, true, /*masked*/ is_mem_shared);
         llama_set_embeddings_nextn(ctx_dft, true, /*masked*/ true);
+
+        if (const std::string v = mtp_env_for_model(llama_get_model(ctx_tgt), "LLAMA_MTP_P_CONT"); !v.empty()) {
+            const float ov = std::strtof(v.c_str(), nullptr);
+            if (ov > 0.0f && ov <= 1.0f) {
+                this->p_cont = ov;
+            }
+        }
 
         if (chain_heads) {
             this->params.n_max = std::min(this->params.n_max, n_mtp_layers);
@@ -2336,6 +2371,24 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     drafting[seq_id] = false;
                     n_drafting--;
                     continue;
+                }
+
+                // hc83: confidence-gated continuation (paired with LLAMA_SMALL_SCHED_CACHE=1)
+                if (p_cont > 0.0f && cur_p->size > 0) {
+                    float p_tok = cur_p->data[0].p;
+                    if (dp.result_q && id != cur_p->data[0].id) {
+                        for (size_t k = 1; k < cur_p->size; ++k) {
+                            if (cur_p->data[k].id == id) {
+                                p_tok = cur_p->data[k].p;
+                                break;
+                            }
+                        }
+                    }
+                    if (p_tok < p_cont) {
+                        drafting[seq_id] = false;
+                        n_drafting--;
+                        continue;
+                    }
                 }
 
                 if (chain_heads) {
