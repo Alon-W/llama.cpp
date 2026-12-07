@@ -2198,7 +2198,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         llama_context * c; bool on;
         dual_guard(llama_context * c_, bool on_) : c(c_), on(on_) { if (on) { c->dual_sched_swap(); } }
         ~dual_guard() { if (on) { c->dual_sched_swap(); } }
-    } dual(this, dual_env && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && batch_inp.tokens.size() <= 4 && memory);
+    } dual(this, dual_env && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && batch_inp.tokens.size() <= 6 && memory);
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);

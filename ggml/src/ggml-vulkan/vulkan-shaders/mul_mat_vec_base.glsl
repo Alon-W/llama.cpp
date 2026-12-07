@@ -43,10 +43,10 @@ layout (push_constant) uniform parameter
 #ifdef MUL_MAT_ID
 uint expert_id;
 bool expert_skip; // an id of -1 skips the slot, the result row is zeroed
-uint b_offset_pair;
-uint d_offset_pair;
-uint slot_pair;
-bool has_pair;
+uint b_offs_id[4];
+uint d_offs_id[4];
+uint sc_idx_id[4];
+uint n_active_id;
 #endif
 
 void get_offsets(out uint a_offset, out uint b_offset, out uint d_offset) {
@@ -102,7 +102,7 @@ layout (constant_id = 2) const uint NUM_COLS = 1;
 void reduce_result(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offset, const in uint32_t first_row, const in uint32_t num_rows, const in uint32_t tid) {
     [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
 #ifdef MUL_MAT_ID
-        if (NUM_COLS == 2 && j == 1 && !has_pair) {
+        if (NUM_COLS > 1 && j >= n_active_id) {
             continue;
         }
 #endif
@@ -114,10 +114,10 @@ void reduce_result(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t 
     if (tid == 0) {
         [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
 #ifdef MUL_MAT_ID
-            if (NUM_COLS == 2 && j == 1 && !has_pair) {
+            if (NUM_COLS > 1 && j >= n_active_id) {
                 continue;
             }
-            const uint dst_off = (NUM_COLS == 2 && j == 1) ? d_offset_pair : d_offset;
+            const uint dst_off = (NUM_COLS > 1 && j > 0u) ? d_offs_id[j] : d_offset;
 #endif
             [[unroll]] for (uint n = 0; n < num_rows; ++n) {
 #ifdef MUL_MAT_ID
@@ -126,12 +126,12 @@ void reduce_result(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t 
                 }
                 if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE0) != 0) {
                     const uint e_i1 = (p.expert_i1 == 0xFFFFFFFFu) ? gl_WorkGroupID.z : p.expert_i1;
-                    const uint sc_idx = (NUM_COLS == 2 && j == 1) ? (slot_pair + p.nei0) : (gl_GlobalInvocationID.y + e_i1 * p.nei0);
+                    const uint sc_idx = (NUM_COLS > 1 && j > 0u) ? sc_idx_id[j] : (gl_GlobalInvocationID.y + e_i1 * p.nei0);
                     temp[j][n] *= FLOAT_TYPE(data_fuse0[sc_idx]);
                 }
                 if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE1) != 0) {
                     const uint e_i1 = (p.expert_i1 == 0xFFFFFFFFu) ? gl_WorkGroupID.z : p.expert_i1;
-                    const uint sc_idx = (NUM_COLS == 2 && j == 1) ? (slot_pair + p.nei0) : (gl_GlobalInvocationID.y + e_i1 * p.nei0);
+                    const uint sc_idx = (NUM_COLS > 1 && j > 0u) ? sc_idx_id[j] : (gl_GlobalInvocationID.y + e_i1 * p.nei0);
                     temp[j][n] *= FLOAT_TYPE(data_fuse1[sc_idx]);
                 }
                 if (expert_skip) {
@@ -161,7 +161,7 @@ void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offs
     // sum up partial sums within a subgroup
     [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
 #ifdef MUL_MAT_ID
-        if (NUM_COLS == 2 && j == 1 && !has_pair) {
+        if (NUM_COLS > 1 && j >= n_active_id) {
             continue;
         }
 #endif
@@ -174,7 +174,7 @@ void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offs
     if (gl_SubgroupInvocationID == 0) {
         [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
 #ifdef MUL_MAT_ID
-            if (NUM_COLS == 2 && j == 1 && !has_pair) {
+            if (NUM_COLS > 1 && j >= n_active_id) {
                 continue;
             }
 #endif
@@ -187,10 +187,10 @@ void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offs
     if (tid == 0) {
         [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
 #ifdef MUL_MAT_ID
-            if (NUM_COLS == 2 && j == 1 && !has_pair) {
+            if (NUM_COLS > 1 && j >= n_active_id) {
                 continue;
             }
-            const uint dst_off = (NUM_COLS == 2 && j == 1) ? d_offset_pair : d_offset;
+            const uint dst_off = (NUM_COLS > 1 && j > 0u) ? d_offs_id[j] : d_offset;
 #endif
             [[unroll]] for (uint n = 0; n < num_rows; ++n) {
                 temp[j][n] = FLOAT_TYPE(0);
@@ -203,12 +203,12 @@ void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offs
                 }
                 if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE0) != 0) {
                     const uint e_i1 = (p.expert_i1 == 0xFFFFFFFFu) ? gl_WorkGroupID.z : p.expert_i1;
-                    const uint sc_idx = (NUM_COLS == 2 && j == 1) ? (slot_pair + p.nei0) : (gl_GlobalInvocationID.y + e_i1 * p.nei0);
+                    const uint sc_idx = (NUM_COLS > 1 && j > 0u) ? sc_idx_id[j] : (gl_GlobalInvocationID.y + e_i1 * p.nei0);
                     temp[j][n] *= FLOAT_TYPE(data_fuse0[sc_idx]);
                 }
                 if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE1) != 0) {
                     const uint e_i1 = (p.expert_i1 == 0xFFFFFFFFu) ? gl_WorkGroupID.z : p.expert_i1;
-                    const uint sc_idx = (NUM_COLS == 2 && j == 1) ? (slot_pair + p.nei0) : (gl_GlobalInvocationID.y + e_i1 * p.nei0);
+                    const uint sc_idx = (NUM_COLS > 1 && j > 0u) ? sc_idx_id[j] : (gl_GlobalInvocationID.y + e_i1 * p.nei0);
                     temp[j][n] *= FLOAT_TYPE(data_fuse1[sc_idx]);
                 }
                 if (expert_skip) {
@@ -248,10 +248,10 @@ void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offs
     if (tid == 0) {
         [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
 #ifdef MUL_MAT_ID
-            if (NUM_COLS == 2 && j == 1 && !has_pair) {
+            if (NUM_COLS > 1 && j >= n_active_id) {
                 continue;
             }
-            const uint dst_off = (NUM_COLS == 2 && j == 1) ? d_offset_pair : d_offset;
+            const uint dst_off = (NUM_COLS > 1 && j > 0u) ? d_offs_id[j] : d_offset;
 #endif
             [[unroll]] for (uint n = 0; n < num_rows; ++n) {
 #ifdef MUL_MAT_ID
@@ -260,12 +260,12 @@ void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offs
                 }
                 if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE0) != 0) {
                     const uint e_i1 = (p.expert_i1 == 0xFFFFFFFFu) ? gl_WorkGroupID.z : p.expert_i1;
-                    const uint sc_idx = (NUM_COLS == 2 && j == 1) ? (slot_pair + p.nei0) : (gl_GlobalInvocationID.y + e_i1 * p.nei0);
+                    const uint sc_idx = (NUM_COLS > 1 && j > 0u) ? sc_idx_id[j] : (gl_GlobalInvocationID.y + e_i1 * p.nei0);
                     tmpsh[j][n][0] *= FLOAT_TYPE(data_fuse0[sc_idx]);
                 }
                 if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE1) != 0) {
                     const uint e_i1 = (p.expert_i1 == 0xFFFFFFFFu) ? gl_WorkGroupID.z : p.expert_i1;
-                    const uint sc_idx = (NUM_COLS == 2 && j == 1) ? (slot_pair + p.nei0) : (gl_GlobalInvocationID.y + e_i1 * p.nei0);
+                    const uint sc_idx = (NUM_COLS > 1 && j > 0u) ? sc_idx_id[j] : (gl_GlobalInvocationID.y + e_i1 * p.nei0);
                     tmpsh[j][n][0] *= FLOAT_TYPE(data_fuse1[sc_idx]);
                 }
                 if (expert_skip) {

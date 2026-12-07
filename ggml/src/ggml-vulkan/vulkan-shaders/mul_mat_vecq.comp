@@ -55,12 +55,12 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
 #if defined(HAS_MMVQ_COLS)
     if (NUM_COLS > 1 && NUM_COLS <= 4
 #ifdef MUL_MAT_ID
-        && has_pair
+        && n_active_id > 1u
 #endif
     ) {
         [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
 #ifdef MUL_MAT_ID
-            const uint b_block_idx = col / QUANT_K_Q8_1 + (j == 0u ? b_offset : b_offset_pair);
+            const uint b_block_idx = col / QUANT_K_Q8_1 + (j == 0u ? b_offset : b_offs_id[j]);
 #else
             const uint b_block_idx = (j*p.batch_stride_b + col) / QUANT_K_Q8_1 + b_offset;
 #endif
@@ -108,7 +108,7 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
 #endif
     [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
 #ifdef MUL_MAT_ID
-        if (NUM_COLS == 2 && j == 1) {
+        if (NUM_COLS > 1 && j > 0u) {
             break;
         }
 #endif
@@ -166,8 +166,12 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
     a_offset *= QUANT_K / QUANT_K_Q8_1;
     b_offset /= QUANT_K_Q8_1;
 #ifdef MUL_MAT_ID
-    if (NUM_COLS == 2 && !has_pair) {
-        b_offset_pair = b_offset;
+    if (NUM_COLS > 1) {
+        [[unroll]] for (uint c = 1u; c < NUM_COLS; ++c) {
+            if (c >= n_active_id) {
+                b_offs_id[c] = b_offset;
+            }
+        }
     }
 #endif
 
@@ -228,8 +232,12 @@ void compute_outputs_half_wave(const uint32_t first_row, const uint32_t lane) {
     a_offset *= QUANT_K / QUANT_K_Q8_1;
     b_offset /= QUANT_K_Q8_1;
 #ifdef MUL_MAT_ID
-    if (NUM_COLS == 2 && !has_pair) {
-        b_offset_pair = b_offset;
+    if (NUM_COLS > 1) {
+        [[unroll]] for (uint c = 1u; c < NUM_COLS; ++c) {
+            if (c >= n_active_id) {
+                b_offs_id[c] = b_offset;
+            }
+        }
     }
 #endif
 
@@ -254,7 +262,7 @@ void compute_outputs_half_wave(const uint32_t first_row, const uint32_t lane) {
 
     [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
 #ifdef MUL_MAT_ID
-        if (NUM_COLS == 2 && j == 1 && !has_pair) {
+        if (NUM_COLS > 1 && j >= n_active_id) {
             continue;
         }
 #endif
@@ -271,10 +279,10 @@ void compute_outputs_half_wave(const uint32_t first_row, const uint32_t lane) {
     if (lane == 0 && num_rows > 0) {
         [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
 #ifdef MUL_MAT_ID
-            if (NUM_COLS == 2 && j == 1 && !has_pair) {
+            if (NUM_COLS > 1 && j >= n_active_id) {
                 continue;
             }
-            const uint dst_off = (NUM_COLS == 2 && j == 1) ? d_offset_pair : d_offset;
+            const uint dst_off = (NUM_COLS > 1 && j > 0u) ? d_offs_id[j] : d_offset;
 #endif
             for (uint n = 0; n < num_rows; ++n) {
 #ifdef MUL_MAT_ID
@@ -283,12 +291,12 @@ void compute_outputs_half_wave(const uint32_t first_row, const uint32_t lane) {
                 }
                 if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE0) != 0) {
                     const uint e_i1 = (p.expert_i1 == 0xFFFFFFFFu) ? gl_WorkGroupID.z : p.expert_i1;
-                    const uint sc_idx = (NUM_COLS == 2 && j == 1) ? (slot_pair + p.nei0) : (gl_GlobalInvocationID.y + e_i1 * p.nei0);
+                    const uint sc_idx = (NUM_COLS > 1 && j > 0u) ? sc_idx_id[j] : (gl_GlobalInvocationID.y + e_i1 * p.nei0);
                     temp[j][n] *= FLOAT_TYPE(data_fuse0[sc_idx]);
                 }
                 if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE1) != 0) {
                     const uint e_i1 = (p.expert_i1 == 0xFFFFFFFFu) ? gl_WorkGroupID.z : p.expert_i1;
-                    const uint sc_idx = (NUM_COLS == 2 && j == 1) ? (slot_pair + p.nei0) : (gl_GlobalInvocationID.y + e_i1 * p.nei0);
+                    const uint sc_idx = (NUM_COLS > 1 && j > 0u) ? sc_idx_id[j] : (gl_GlobalInvocationID.y + e_i1 * p.nei0);
                     temp[j][n] *= FLOAT_TYPE(data_fuse1[sc_idx]);
                 }
                 if (expert_skip) {
@@ -312,43 +320,40 @@ void compute_outputs_half_wave(const uint32_t first_row, const uint32_t lane) {
 
 void main() {
 #ifdef MUL_MAT_ID
-    has_pair = false;
-    b_offset_pair = 0u;
-    d_offset_pair = 0u;
-    slot_pair = 0u;
+    n_active_id = 1u;
     bool skip_wg = false;
 #if defined(HAS_MMVQ_COLS)
-    if (NUM_COLS == 2) {
+    if (NUM_COLS > 1 && NUM_COLS <= 4) {
         const uint slot = gl_WorkGroupID.y;
         const uint tok  = gl_WorkGroupID.z;
         const int  ex   = data_ids[slot + tok * p.nbi1];
         if (ex != -1) {
-            if (tok == 1u) {
-                bool first_in_1 = true;
-                for (uint j = 0u; j < slot; ++j) {
-                    if (data_ids[j + p.nbi1] == ex) { first_in_1 = false; break; }
-                }
-                if (first_in_1) {
+            bool first_in_tok = true;
+            for (uint j = 0u; j < slot; ++j) {
+                if (data_ids[j + tok * p.nbi1] == ex) { first_in_tok = false; break; }
+            }
+            if (first_in_tok) {
+                // If an earlier token already contains ex, that workgroup handles us.
+                for (uint t = 0u; t < tok; ++t) {
                     for (uint j = 0u; j < p.nei0; ++j) {
-                        if (data_ids[j] == ex) {
+                        if (data_ids[j + t * p.nbi1] == ex) {
                             skip_wg = true;
                             break;
                         }
                     }
+                    if (skip_wg) { break; }
                 }
-            } else {
-                bool first_in_0 = true;
-                for (uint j = 0u; j < slot; ++j) {
-                    if (data_ids[j] == ex) { first_in_0 = false; break; }
-                }
-                if (first_in_0) {
-                    for (uint j = 0u; j < p.nei0; ++j) {
-                        if (data_ids[j + p.nbi1] == ex) {
-                            has_pair = true;
-                            slot_pair = j;
-                            b_offset_pair = ((j % p.ne11) * p.stride_b + p.batch_stride_b) / QUANT_K_Q8_1;
-                            d_offset_pair = j * p.stride_d + p.batch_stride_d;
-                            break;
+                if (!skip_wg) {
+                    // Claim the first occurrence of ex in each later token t > tok.
+                    for (uint t = tok + 1u; t < NUM_COLS; ++t) {
+                        for (uint j = 0u; j < p.nei0; ++j) {
+                            if (data_ids[j + t * p.nbi1] == ex) {
+                                b_offs_id[n_active_id] = ((j % p.ne11) * p.stride_b + t * p.batch_stride_b) / QUANT_K_Q8_1;
+                                d_offs_id[n_active_id] = j * p.stride_d + t * p.batch_stride_d;
+                                sc_idx_id[n_active_id] = j + t * p.nei0;
+                                n_active_id++;
+                                break;
+                            }
                         }
                     }
                 }

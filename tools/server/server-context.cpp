@@ -1396,9 +1396,6 @@ private:
         const bool is_resume = sleeping;
 
         params_base = params;
-        const auto output_limits = server_output_limits(params_base);
-        params_base.n_outputs_max = output_limits.total;
-        params_base.n_outputs_max_per_seq = output_limits.per_seq;
 
         const bool has_mmproj = !params.mmproj.path.empty();
         const bool has_draft = params.speculative.has_dft();
@@ -1406,6 +1403,42 @@ private:
                                         params_base.speculative.types.end(),
                                         COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params_base.speculative.types.end();
         const bool has_spec = has_draft || spec_mtp;
+
+        // hc82: allow per-model LLAMA_MTP_N_MAX override (plain int or comma-separated substr=int matched against model path/name)
+        // before server_output_limits / context allocation so target logit buffers are sized for the overridden n_max.
+        if (spec_mtp) {
+            if (const char * e = std::getenv("LLAMA_MTP_N_MAX"); e && *e) {
+                std::string s(e);
+                int32_t ov = 0;
+                if (s.find('=') == std::string::npos) {
+                    ov = std::atoi(s.c_str());
+                } else {
+                    const std::string hay = params_base.model.path + " " + params_base.model.get_name();
+                    size_t pos = 0;
+                    while (pos < s.size()) {
+                        size_t next = s.find(',', pos);
+                        std::string entry = s.substr(pos, next == std::string::npos ? std::string::npos : next - pos);
+                        size_t eq = entry.find('=');
+                        if (eq != std::string::npos) {
+                            std::string key = entry.substr(0, eq);
+                            if (!key.empty() && hay.find(key) != std::string::npos) {
+                                ov = std::atoi(entry.substr(eq + 1).c_str());
+                                break;
+                            }
+                        }
+                        if (next == std::string::npos) { break; }
+                        pos = next + 1;
+                    }
+                }
+                if (ov > 0) {
+                    params_base.speculative.draft.n_max = ov;
+                }
+            }
+        }
+
+        const auto output_limits = server_output_limits(params_base);
+        params_base.n_outputs_max = output_limits.total;
+        params_base.n_outputs_max_per_seq = output_limits.per_seq;
 
         if (callback_state) {
             std::vector<std::string> stages = {"text_model"};
