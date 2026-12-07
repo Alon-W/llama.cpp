@@ -322,8 +322,15 @@ void main() {
 #ifdef MUL_MAT_ID
     n_active_id = 1u;
     bool skip_wg = false;
+    {
+        const uint slot0 = gl_WorkGroupID.y;
+        const uint tok0  = (p.expert_i1 == 0xFFFFFFFFu) ? gl_WorkGroupID.z : p.expert_i1;
+        if (data_ids[slot0 + tok0 * p.nbi1] == -2) {
+            skip_wg = true;
+        }
+    }
 #if defined(HAS_MMVQ_COLS)
-    if (NUM_COLS > 1 && NUM_COLS <= 4) {
+    if (!skip_wg && NUM_COLS > 1 && NUM_COLS <= 4) {
         const uint slot = gl_WorkGroupID.y;
         const uint tok  = gl_WorkGroupID.z;
         const int  ex   = data_ids[slot + tok * p.nbi1];

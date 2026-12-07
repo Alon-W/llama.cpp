@@ -1434,6 +1434,24 @@ private:
                     params_base.speculative.draft.n_max = ov;
                 }
             }
+            // hc84: optional zero-GPU-cost ngram-simple drafter prepended before draft-mtp (e.g. LLAMA_SPEC_PREPEND_NGRAM=10:5)
+            if (const char * e = std::getenv("LLAMA_SPEC_PREPEND_NGRAM"); e && *e && std::atoi(e) > 0) {
+                int sn = 10, sm = 5;
+                if (const char * col = std::strchr(e, ':')) {
+                    sn = std::atoi(e);
+                    sm = std::atoi(col + 1);
+                } else {
+                    sn = std::atoi(e);
+                }
+                if (sn >= 1 && sm >= 1) {
+                    params_base.speculative.ngram_simple.size_n = sn;
+                    params_base.speculative.ngram_simple.size_m = sm;
+                    auto & types = params_base.speculative.types;
+                    if (std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE) == types.end()) {
+                        types.insert(types.begin(), COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE);
+                    }
+                }
+            }
         }
 
         const auto output_limits = server_output_limits(params_base);

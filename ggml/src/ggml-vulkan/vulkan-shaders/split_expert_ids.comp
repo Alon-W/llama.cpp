@@ -1,0 +1,34 @@
+#version 450
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly  buffer InIds   { int ids_in[];   };
+layout(binding = 1) readonly  buffer HotMap  { int hot_map[];  };
+layout(binding = 2) writeonly buffer OutHot  { int ids_hot[];  };
+layout(binding = 3) writeonly buffer OutCold { int ids_cold[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+    uint n_exp;
+} p;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.n) {
+        return;
+    }
+    int e = ids_in[i];
+    if (e < 0 || uint(e) >= p.n_exp) {
+        ids_hot[i]  = e;
+        ids_cold[i] = -2;
+        return;
+    }
+    int slot = hot_map[e];
+    if (slot >= 0) {
+        ids_hot[i]  = slot;
+        ids_cold[i] = -2;
+    } else {
+        ids_hot[i]  = -2;
+        ids_cold[i] = e;
+    }
+}
