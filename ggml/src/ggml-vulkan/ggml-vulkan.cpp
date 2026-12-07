@@ -3646,7 +3646,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_q8_1_f32[w][GGML_TYPE_IQ3_XXS], "mul_mat_vec_id_iq3_xxs_q8_1_f32", arr_dmmv_id_iq3_xxs_q8_1_f32_len[reduc], arr_dmmv_id_iq3_xxs_q8_1_f32_data[reduc], "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_iq2_id, 1, 1}, {wg_size_subgroup_int, rm_iq2_id}, 1, true, use_subgroups, subgroup_size_int);
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_q8_1_f32[w][GGML_TYPE_IQ3_S], "mul_mat_vec_id_iq3_s_q8_1_f32", arr_dmmv_id_iq3_s_q8_1_f32_len[reduc], arr_dmmv_id_iq3_s_q8_1_f32_data[reduc], "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_iq2_id, 1, 1}, {wg_size_subgroup_int, rm_iq2_id}, 1, true, use_subgroups, subgroup_size_int);
 
-            const uint32_t rm_pair_iq = is_rdna2 ? 4u : rm_id(rm_iq2_int(0));
+            const uint32_t rm_pair_iq = rm_iq2_id;
             // NUM_COLS=2 paired-token MUL_MAT_ID_VEC pipelines (deduplicates shared experts across batch=2, e.g. MTP verify)
             const struct {
                 ggml_type type;
@@ -9447,8 +9447,7 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
         return !e || atoi(e) != 0;
     }();
     bool using_pair_pipeline = false;
-    if (dmmv != nullptr && mmid_pair_en && nei1 == 2 && ne01 <= ctx->device->properties.limits.maxComputeWorkGroupCount[0] &&
-        (ctx->num_additional_fused_ops == 0 || (ctx->num_additional_fused_ops == 1 && cgraph->nodes[node_idx + 1]->op == GGML_OP_ADD_ID))) {
+    if (dmmv != nullptr && mmid_pair_en && nei1 == 2 && ne01 <= ctx->device->properties.limits.maxComputeWorkGroupCount[0]) {
         const uint32_t wg_idx = (dmmv == ctx->device->pipeline_dequant_mul_mat_vec_id_q8_1_f32[DMMV_WG_SIZE_LARGE][src0->type])
                                 ? DMMV_WG_SIZE_LARGE : DMMV_WG_SIZE_SUBGROUP;
         vk_pipeline dmmv_pair = ctx->device->pipeline_dequant_mul_mat_vec_id_pair_q8_1_f32[wg_idx][src0->type];
@@ -16703,10 +16702,10 @@ bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgr
         if (get_misalign_bytes(ctx, scale) != 0) {
             return false;
         }
-        // shader only indexes by expert index
+        // shader indexes by expert_i0 + e_i1 * nei0
         if (scale->ne[0] != 1 ||
             scale->ne[1] != mul->ne[1] ||
-            scale->ne[2] != 1 ||
+            scale->ne[2] != mul->ne[2] ||
             scale->ne[3] != 1) {
             return false;
         }

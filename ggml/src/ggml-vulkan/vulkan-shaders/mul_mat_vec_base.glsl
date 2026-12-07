@@ -45,6 +45,7 @@ uint expert_id;
 bool expert_skip; // an id of -1 skips the slot, the result row is zeroed
 uint b_offset_pair;
 uint d_offset_pair;
+uint slot_pair;
 bool has_pair;
 #endif
 
@@ -124,12 +125,14 @@ void reduce_result(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t 
                     temp[j][n] += FLOAT_TYPE(data_fuse0[expert_id*p.stride_d + first_row + n]);
                 }
                 if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE0) != 0) {
-                    const uint expert_i0 = gl_GlobalInvocationID.y;
-                    temp[j][n] *= FLOAT_TYPE(data_fuse0[expert_i0]);
+                    const uint e_i1 = (p.expert_i1 == 0xFFFFFFFFu) ? gl_WorkGroupID.z : p.expert_i1;
+                    const uint sc_idx = (NUM_COLS == 2 && j == 1) ? (slot_pair + p.nei0) : (gl_GlobalInvocationID.y + e_i1 * p.nei0);
+                    temp[j][n] *= FLOAT_TYPE(data_fuse0[sc_idx]);
                 }
                 if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE1) != 0) {
-                    const uint expert_i0 = gl_GlobalInvocationID.y;
-                    temp[j][n] *= FLOAT_TYPE(data_fuse1[expert_i0]);
+                    const uint e_i1 = (p.expert_i1 == 0xFFFFFFFFu) ? gl_WorkGroupID.z : p.expert_i1;
+                    const uint sc_idx = (NUM_COLS == 2 && j == 1) ? (slot_pair + p.nei0) : (gl_GlobalInvocationID.y + e_i1 * p.nei0);
+                    temp[j][n] *= FLOAT_TYPE(data_fuse1[sc_idx]);
                 }
                 if (expert_skip) {
                     temp[j][n] = FLOAT_TYPE(0);
@@ -199,12 +202,14 @@ void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offs
                     temp[j][n] += FLOAT_TYPE(data_fuse0[expert_id*p.stride_d + first_row + n]);
                 }
                 if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE0) != 0) {
-                    const uint expert_i0 = gl_GlobalInvocationID.y;
-                    temp[j][n] *= FLOAT_TYPE(data_fuse0[expert_i0]);
+                    const uint e_i1 = (p.expert_i1 == 0xFFFFFFFFu) ? gl_WorkGroupID.z : p.expert_i1;
+                    const uint sc_idx = (NUM_COLS == 2 && j == 1) ? (slot_pair + p.nei0) : (gl_GlobalInvocationID.y + e_i1 * p.nei0);
+                    temp[j][n] *= FLOAT_TYPE(data_fuse0[sc_idx]);
                 }
                 if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE1) != 0) {
-                    const uint expert_i0 = gl_GlobalInvocationID.y;
-                    temp[j][n] *= FLOAT_TYPE(data_fuse1[expert_i0]);
+                    const uint e_i1 = (p.expert_i1 == 0xFFFFFFFFu) ? gl_WorkGroupID.z : p.expert_i1;
+                    const uint sc_idx = (NUM_COLS == 2 && j == 1) ? (slot_pair + p.nei0) : (gl_GlobalInvocationID.y + e_i1 * p.nei0);
+                    temp[j][n] *= FLOAT_TYPE(data_fuse1[sc_idx]);
                 }
                 if (expert_skip) {
                     temp[j][n] = FLOAT_TYPE(0);
@@ -254,12 +259,14 @@ void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offs
                     tmpsh[j][n][0] += FLOAT_TYPE(data_fuse0[expert_id*p.stride_d + first_row + n]);
                 }
                 if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE0) != 0) {
-                    const uint expert_i0 = gl_GlobalInvocationID.y;
-                    tmpsh[j][n][0] *= FLOAT_TYPE(data_fuse0[expert_i0]);
+                    const uint e_i1 = (p.expert_i1 == 0xFFFFFFFFu) ? gl_WorkGroupID.z : p.expert_i1;
+                    const uint sc_idx = (NUM_COLS == 2 && j == 1) ? (slot_pair + p.nei0) : (gl_GlobalInvocationID.y + e_i1 * p.nei0);
+                    tmpsh[j][n][0] *= FLOAT_TYPE(data_fuse0[sc_idx]);
                 }
                 if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE1) != 0) {
-                    const uint expert_i0 = gl_GlobalInvocationID.y;
-                    tmpsh[j][n][0] *= FLOAT_TYPE(data_fuse1[expert_i0]);
+                    const uint e_i1 = (p.expert_i1 == 0xFFFFFFFFu) ? gl_WorkGroupID.z : p.expert_i1;
+                    const uint sc_idx = (NUM_COLS == 2 && j == 1) ? (slot_pair + p.nei0) : (gl_GlobalInvocationID.y + e_i1 * p.nei0);
+                    tmpsh[j][n][0] *= FLOAT_TYPE(data_fuse1[sc_idx]);
                 }
                 if (expert_skip) {
                     tmpsh[j][n][0] = FLOAT_TYPE(0);

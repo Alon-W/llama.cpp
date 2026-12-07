@@ -282,12 +282,14 @@ void compute_outputs_half_wave(const uint32_t first_row, const uint32_t lane) {
                     temp[j][n] += FLOAT_TYPE(data_fuse0[expert_id*p.stride_d + first_row + n]);
                 }
                 if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE0) != 0) {
-                    const uint expert_i0 = gl_GlobalInvocationID.y;
-                    temp[j][n] *= FLOAT_TYPE(data_fuse0[expert_i0]);
+                    const uint e_i1 = (p.expert_i1 == 0xFFFFFFFFu) ? gl_WorkGroupID.z : p.expert_i1;
+                    const uint sc_idx = (NUM_COLS == 2 && j == 1) ? (slot_pair + p.nei0) : (gl_GlobalInvocationID.y + e_i1 * p.nei0);
+                    temp[j][n] *= FLOAT_TYPE(data_fuse0[sc_idx]);
                 }
                 if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE1) != 0) {
-                    const uint expert_i0 = gl_GlobalInvocationID.y;
-                    temp[j][n] *= FLOAT_TYPE(data_fuse1[expert_i0]);
+                    const uint e_i1 = (p.expert_i1 == 0xFFFFFFFFu) ? gl_WorkGroupID.z : p.expert_i1;
+                    const uint sc_idx = (NUM_COLS == 2 && j == 1) ? (slot_pair + p.nei0) : (gl_GlobalInvocationID.y + e_i1 * p.nei0);
+                    temp[j][n] *= FLOAT_TYPE(data_fuse1[sc_idx]);
                 }
                 if (expert_skip) {
                     temp[j][n] = FLOAT_TYPE(0);
@@ -313,6 +315,7 @@ void main() {
     has_pair = false;
     b_offset_pair = 0u;
     d_offset_pair = 0u;
+    slot_pair = 0u;
     bool skip_wg = false;
 #if defined(HAS_MMVQ_COLS)
     if (NUM_COLS == 2) {
@@ -342,6 +345,7 @@ void main() {
                     for (uint j = 0u; j < p.nei0; ++j) {
                         if (data_ids[j + p.nbi1] == ex) {
                             has_pair = true;
+                            slot_pair = j;
                             b_offset_pair = ((j % p.ne11) * p.stride_b + p.batch_stride_b) / QUANT_K_Q8_1;
                             d_offset_pair = j * p.stride_d + p.batch_stride_d;
                             break;

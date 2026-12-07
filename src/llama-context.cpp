@@ -1631,7 +1631,14 @@ bool llama_context::h_nextn_dev_alloc() {
     h_nextn_dev = ggml_new_tensor_2d(ctx_h_nextn_dev.get(), GGML_TYPE_F32, model.hparams.n_embd_out(), cparams.n_batch + cparams.n_seq_max);
     ggml_set_name(h_nextn_dev, "h_nextn_dev");
 
+    const bool h_nextn_host = getenv("LLAMA_QSA_KV_HOST") != nullptr && atoi(getenv("LLAMA_QSA_KV_HOST")) != 0;
+    if (h_nextn_host) {
+        setenv("GGML_VK_FORCE_HOST_ALLOC", "1", 1);
+    }
     buf_h_nextn_dev.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_h_nextn_dev.get(), ggml_backend_dev_buffer_type(h_nextn_dev_dev)));
+    if (h_nextn_host) {
+        unsetenv("GGML_VK_FORCE_HOST_ALLOC");
+    }
     if (!buf_h_nextn_dev) {
         return fail("failed to allocate the h_nextn device buffer");
     }
@@ -2191,7 +2198,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         llama_context * c; bool on;
         dual_guard(llama_context * c_, bool on_) : c(c_), on(on_) { if (on) { c->dual_sched_swap(); } }
         ~dual_guard() { if (on) { c->dual_sched_swap(); } }
-    } dual(this, dual_env && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && batch_inp.tokens.size() == 1 && memory);
+    } dual(this, dual_env && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && batch_inp.tokens.size() <= 4 && memory);
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);

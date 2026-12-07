@@ -1840,6 +1840,41 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     int32_t n_batch_tgt = 0;
     std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
 
+    // hc78a: defer small decode catch-up batches in process() and coalesce them into the immediately following draft() call
+    struct deferred_entry {
+        llama_token        id;
+        llama_pos          pos;
+        std::vector<float> h;
+    };
+    std::vector<std::vector<deferred_entry>> deferred; // [n_seq]
+    bool coalesce_en = false;
+
+    bool flush_deferred() {
+        bool any = false;
+        for (const auto & d : deferred) {
+            if (!d.empty()) { any = true; break; }
+        }
+        if (!any) {
+            return true;
+        }
+        batch.clear();
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            for (const auto & e : deferred[seq_id]) {
+                const int32_t idx = batch.add(e.id, e.pos, seq_id, false);
+                batch.set_embd_state(idx, { e.h.data(), 1, (size_t) n_embd });
+            }
+        }
+        const int32_t rc = llama_process(this->params.ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        for (auto & d : deferred) {
+            d.clear();
+        }
+        if (rc != 0) {
+            SPC_ERR("flush_deferred: llama_process(ctx_dft) failed rc=%d\n", (int) rc);
+            return false;
+        }
+        return true;
+    }
+
     common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
         , params(params.draft)
@@ -1918,6 +1953,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         n_batch_tgt = (int32_t) llama_n_batch(ctx_tgt);
         verify_row0.assign(n_seq, -1);
+        deferred.assign(n_seq, {});
+        {
+            const char * e = std::getenv("LLAMA_MTP_COALESCE");
+            coalesce_en = !e || std::atoi(e) != 0;
+        }
 
         // shared memory and chained heads keep the host rows
         if (!is_mem_shared && !chain_heads) {
@@ -1949,6 +1989,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     }
 
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
+        // flush any deferred prefill-tail tokens before checking pos_max
+        flush_deferred();
         // reset here rather than per round, or two identical requests differ
         common_sampler_reset(smpls[seq_id].get());
 
@@ -2024,6 +2066,28 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         // if kv is shared with target (e.g Gemma4), then we can skip this catch-up decode
         if (!is_mem_shared && !skip_decode) {
+            if (!flush_deferred()) {
+                return false;
+            }
+            if (coalesce_en && !chain_heads && n_tokens <= 8 && batch_in.has_token()) {
+                const float * h_tgt = dev_rows ? nullptr : llama_get_embeddings_nextn(ctx_tgt);
+                for (int k = 0; k < n_tokens; ++k) {
+                    const auto & t = batch_in.tokens[k];
+                    const llama_seq_id seq_id = t.seq_id;
+                    deferred_entry e;
+                    e.id  = t.id;
+                    e.pos = t.pos[0];
+                    e.h.resize(n_embd);
+                    if (k == i_batch_beg[seq_id]) {
+                        std::memcpy(e.h.data(), pending_h[seq_id].data(), row_bytes);
+                    } else if (dev_rows) {
+                        llama_get_embeddings_nextn_rows(ctx_tgt, k - 1, 1, e.h.data());
+                    } else {
+                        std::memcpy(e.h.data(), h_tgt + (size_t) (k - 1) * n_embd, row_bytes);
+                    }
+                    deferred[seq_id].push_back(std::move(e));
+                }
+            } else {
             batch.clear();
 
             // pair each token with the tgt embedding shifted right by one position, and
@@ -2094,6 +2158,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
             if (!ok) {
                 return false;
+            }
             }
         }
 
@@ -2171,6 +2236,17 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 common_sampler_reset(smpls[seq_id].get());
             }
 
+            if (!deferred[seq_id].empty()) {
+                // drop any stale deferred entries at or beyond dp.pos0 (e.g. after rollback)
+                while (!deferred[seq_id].empty() && deferred[seq_id].back().pos >= dp.pos0) {
+                    deferred[seq_id].pop_back();
+                }
+                for (const auto & e : deferred[seq_id]) {
+                    const int32_t didx = batch.add(e.id, e.pos, seq_id, false);
+                    batch.set_embd_state(didx, { e.h.data(), 1, (size_t) n_embd });
+                }
+            }
+
             const int32_t idx = batch.add(dp.id_last, dp.pos0, seq_id, true);
             batch.set_embd_state(idx, { pending_h[seq_id].data(), 1, (size_t) n_embd });
 
@@ -2210,6 +2286,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             // new token (the KV already holds the prefix), while chained heads re-add the
             // whole prefix at the next head. dropped sequences are simply not re-added.
             batch.clear();
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                if (drafting[seq_id]) {
+                    deferred[seq_id].clear();
+                }
+            }
 
             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                 if (!drafting[seq_id]) {
@@ -2309,6 +2390,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             return;
         }
 
+        if (!deferred[seq_id].empty() && deferred[seq_id].size() > (size_t) (1 + n_accepted)) {
+            deferred[seq_id].resize((size_t) (1 + n_accepted));
+        }
+
         const int32_t n_rows = verify_h_rows[seq_id];
         if (n_rows <= 0) {
             return;
@@ -2341,6 +2426,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
         }
+        deferred[seq_id].clear();
 
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
         if (data.size() != row_bytes) {
