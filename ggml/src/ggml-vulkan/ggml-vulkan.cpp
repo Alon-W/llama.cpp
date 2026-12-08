@@ -4723,7 +4723,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_conv2d_dw_cwhn_f32, "conv2d_dw_cwhn_f32", conv2d_dw_cwhn_f32_len, conv2d_dw_cwhn_f32_data, "main", 3, sizeof(vk_op_conv2d_dw_push_constants), {512, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_conv2d_dw_whcn_f16_f32, "conv2d_dw_whcn_f16_f32", conv2d_dw_whcn_f16_f32_len, conv2d_dw_whcn_f16_f32_data, "main", 3, sizeof(vk_op_conv2d_dw_push_constants), {512, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_conv2d_dw_cwhn_f16_f32, "conv2d_dw_cwhn_f16_f32", conv2d_dw_cwhn_f16_f32_len, conv2d_dw_cwhn_f16_f32_data, "main", 3, sizeof(vk_op_conv2d_dw_push_constants), {512, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_split_expert_ids, "split_expert_ids", split_expert_ids_len, split_expert_ids_data, "main", 4, 4 * sizeof(uint32_t), {64, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_split_expert_ids, "split_expert_ids", split_expert_ids_len, split_expert_ids_data, "main", 6, 7 * sizeof(uint32_t), {64, 1, 1}, {}, 1);
 
     for (uint32_t use_push = 0; use_push < 2; ++use_push) {
         for (uint32_t i = 0; i < num_topk_moe_pipelines; ++i) {
@@ -9035,17 +9035,21 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
     }
 }
 
-// hc86/hc87: Per-expert hot-VRAM cache forward declarations (defined below)
+// hc86/hc87/hc90: Per-expert hot-VRAM cache forward declarations (defined below)
 struct vk_hot_expert_entry {
     ggml_backend_buffer_t src_buf = nullptr;
     vk_buffer             hot_buf;
     vk_buffer             hot_map_buf;
+    vk_buffer             count_buf;
+    size_t                count_off = 0;
     uint32_t              n_hot = 0;
 };
-static constexpr size_t VK_HOT_RING_HALF = 65536;
+static constexpr size_t VK_HOT_RING_HALF   = 65536;
+static constexpr size_t VK_HOT_RING_STRIDE = 2 * VK_HOT_RING_HALF + 256; // hot + cold + 256B indirect cmd
 static const vk_hot_expert_entry * ggml_vk_get_hot_experts(
         ggml_backend_vk_context * ctx, vk_context & subctx,
         const ggml_tensor * src0, const vk_subbuffer & d_X, vk_buffer & out_ring, uint32_t & out_ring_slot);
+static bool ggml_vk_hot_dump_enabled();
 
 static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst) {
     VK_LOG_DEBUG("ggml_vk_mul_mat_id_q_f16((" << src0 << ", name=" << src0->name << ", type=" << src0->type << ", ne0=" << src0->ne[0] << ", ne1=" << src0->ne[1] << ", ne2=" << src0->ne[2] << ", ne3=" << src0->ne[3] << ", nb0=" << src0->nb[0] << ", nb1=" << src0->nb[1] << ", nb2=" << src0->nb[2] << ", nb3=" << src0->nb[3];
@@ -9344,16 +9348,19 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
             d_ids_hot  = last_hot_sub_mm;
             d_ids_cold = last_cold_sub_mm;
         } else {
-            const size_t base_off = (size_t)hot_ring_slot * (2 * VK_HOT_RING_HALF);
+            const size_t base_off = (size_t)hot_ring_slot * VK_HOT_RING_STRIDE;
             d_ids_hot  = { hot_ring, base_off,                    VK_HOT_RING_HALF };
             d_ids_cold = { hot_ring, base_off + VK_HOT_RING_HALF, VK_HOT_RING_HALF };
-            const std::array<uint32_t, 4> sp_pc = { (uint32_t)nei0, (uint32_t)nei1, nbi1_el_chk, (uint32_t)src0->ne[2] };
+            const vk_subbuffer d_ind_mm = { hot_ring, base_off + 2 * VK_HOT_RING_HALF, 256 };
+            const std::array<uint32_t, 7> sp_pc = { (uint32_t)nei0, (uint32_t)nei1, nbi1_el_chk, (uint32_t)src0->ne[2], ggml_vk_hot_dump_enabled() ? 1u : 0u, 0u, 0u };
             ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_split_expert_ids,
                 {
                     d_ids,
                     vk_subbuffer{ hot->hot_map_buf, 0, 256 * sizeof(int32_t) },
                     d_ids_hot,
                     d_ids_cold,
+                    vk_subbuffer{ hot->count_buf, hot->count_off, 256 * sizeof(uint32_t) },
+                    d_ind_mm,
                 },
                 sp_pc, { n_ids_packed, 1, 1 });
             ggml_vk_sync_buffers(ctx, subctx);
@@ -9530,16 +9537,20 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
     ctx->prealloc_split_k_need_sync = true;
 }
 
-// hc86/hc87: Per-expert hot-VRAM cache for GTT MoE tensors (LLAMA_VK_HOT_EXPERTS=/path/to/hot.txt:K[:max_layer])
+// hc86/hc87/hc90: Per-expert hot-VRAM cache for GTT MoE tensors (LLAMA_VK_HOT_EXPERTS=/path/to/hot.txt:K[:max_layer])
+// Supports optional per-layer K override in hot.txt: "<layer> K=<n> <e0> <e1> ..."
 struct vk_hot_expert_state {
     std::mutex mutex;
     bool initialized = false;
     bool enabled = false;
+    std::string dump_path;
     uint32_t k_hot = 0;
     int max_layer = 63;
     std::unordered_map<int, std::vector<int>> layer_order;
+    std::unordered_map<int, uint32_t> layer_k;
     std::unordered_map<const ggml_tensor *, vk_hot_expert_entry> entries;
     std::unordered_map<vk_device_struct *, vk_buffer> ids_ring;
+    std::unordered_map<vk_device_struct *, vk_buffer> counts_buf;
     uint32_t ring_idx = 0;
 };
 
@@ -9548,9 +9559,34 @@ static vk_hot_expert_state & ggml_vk_hot_state() {
     return st;
 }
 
+static bool ggml_vk_hot_dump_enabled() {
+    return !ggml_vk_hot_state().dump_path.empty();
+}
+
+static void ggml_vk_hot_flush_dump(vk_hot_expert_state & st) {
+    if (st.dump_path.empty() || st.counts_buf.empty()) return;
+    vk_buffer cbuf = st.counts_buf.begin()->second;
+    if (!cbuf || !cbuf->ptr) return;
+    if (FILE * f = fopen(st.dump_path.c_str(), "w")) {
+        const uint32_t * p = (const uint32_t *)cbuf->ptr;
+        for (int il = 0; il < 64; ++il) {
+            uint64_t s = 0;
+            for (int e = 0; e < 256; ++e) s += p[il * 256 + e];
+            if (s == 0) continue;
+            fprintf(f, "%d", il);
+            for (int e = 0; e < 256; ++e) fprintf(f, " %u", p[il * 256 + e]);
+            fprintf(f, "\n");
+        }
+        fclose(f);
+    }
+}
+
 static void ggml_vk_hot_experts_evict_buffer(ggml_backend_buffer_t buffer) {
     auto & st = ggml_vk_hot_state();
     std::lock_guard<std::mutex> lk(st.mutex);
+    if (!st.dump_path.empty()) {
+        ggml_vk_hot_flush_dump(st);
+    }
     for (auto it = st.entries.begin(); it != st.entries.end(); ) {
         if (it->second.src_buf == buffer) {
             if (it->second.hot_buf)     { ggml_vk_destroy_buffer(it->second.hot_buf); }
@@ -9569,6 +9605,9 @@ static const vk_hot_expert_entry * ggml_vk_get_hot_experts(
     std::lock_guard<std::mutex> lk(st.mutex);
     if (!st.initialized) {
         st.initialized = true;
+        if (const char * dp = getenv("LLAMA_VK_HOT_DUMP"); dp && *dp) {
+            st.dump_path = dp;
+        }
         const char * e = getenv("LLAMA_VK_HOT_EXPERTS");
         if (e && *e) {
             std::string s(e);
@@ -9588,6 +9627,14 @@ static const vk_hot_expert_entry * ggml_vk_get_hot_experts(
                         int il = (int)strtol(p, &end, 10);
                         if (end == p) continue;
                         p = end;
+                        while (*p == ' ' || *p == '\t') ++p;
+                        if ((p[0] == 'K' || p[0] == 'k') && p[1] == '=') {
+                            uint32_t lk_val = (uint32_t)strtol(p + 2, &end, 10);
+                            if (end > p + 2) {
+                                st.layer_k[il] = lk_val;
+                                p = end;
+                            }
+                        }
                         std::vector<int> ord;
                         while (*p) {
                             int v = (int)strtol(p, &end, 10);
@@ -9602,8 +9649,9 @@ static const vk_hot_expert_entry * ggml_vk_get_hot_experts(
                     fclose(f);
                     st.enabled = st.k_hot > 0 && !st.layer_order.empty();
                     if (st.enabled) {
-                        std::cerr << "ggml_vulkan: hc86 hot-expert VRAM cache enabled: K=" << st.k_hot
-                                  << " layers=" << st.layer_order.size() << " max_layer=" << st.max_layer << std::endl;
+                        std::cerr << "ggml_vulkan: hc86/90 hot-expert VRAM cache enabled: K=" << st.k_hot
+                                  << " layers=" << st.layer_order.size() << " max_layer=" << st.max_layer
+                                  << " custom_k=" << st.layer_k.size() << std::endl;
                     }
                 }
             }
@@ -9623,16 +9671,28 @@ static const vk_hot_expert_entry * ggml_vk_get_hot_experts(
         return nullptr;
     }
     const int il = atoi(bp + 4);
-    if (il < 0 || il > st.max_layer) {
+    if (il < 0 || il > st.max_layer || il >= 64) {
         return nullptr;
     }
     auto oit = st.layer_order.find(il);
-    if (oit == st.layer_order.end() || oit->second.size() < st.k_hot) {
+    uint32_t req_k = st.k_hot;
+    auto kit = st.layer_k.find(il);
+    if (kit != st.layer_k.end()) {
+        req_k = kit->second;
+    }
+    if (req_k == 0 || oit == st.layer_order.end() || oit->second.size() < req_k) {
         return nullptr;
     }
     auto & ring = st.ids_ring[ctx->device.get()];
     if (!ring) {
-        ring = ggml_vk_create_buffer_device(ctx->device, 16 * 2 * VK_HOT_RING_HALF); // 16 slots x (64KB hot + 64KB cold), covers prefill ub=512..2048 & decode
+        ring = ggml_vk_create_buffer_device(ctx->device, 16 * VK_HOT_RING_STRIDE); // 16 slots x (64KB hot + 64KB cold + 256B indirect)
+    }
+    auto & cbuf = st.counts_buf[ctx->device.get()];
+    if (!cbuf) {
+        cbuf = ggml_vk_create_buffer_check(ctx->device, 64 * 256 * sizeof(uint32_t),
+            vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent | vk::MemoryPropertyFlagBits::eHostCached,
+            vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
+        memset(cbuf->ptr, 0, 64 * 256 * sizeof(uint32_t));
     }
     out_ring = ring;
     out_ring_slot = (st.ring_idx++) & 15u;
@@ -9642,13 +9702,15 @@ static const vk_hot_expert_entry * ggml_vk_get_hot_experts(
         return &it->second;
     }
 
-    const uint32_t K = std::min<uint32_t>(st.k_hot, (uint32_t)src0->ne[2]);
+    const uint32_t K = std::min<uint32_t>(req_k, (uint32_t)src0->ne[2]);
     const size_t exp_bytes = src0->nb[2];
     vk_hot_expert_entry entry;
     entry.src_buf = src0->buffer;
     entry.n_hot = K;
     entry.hot_buf = ggml_vk_create_buffer_device(ctx->device, (size_t)K * exp_bytes);
     entry.hot_map_buf = ggml_vk_create_buffer_device(ctx->device, 256 * sizeof(int32_t));
+    entry.count_buf = cbuf;
+    entry.count_off = (size_t)il * 256 * sizeof(uint32_t);
 
     std::vector<int32_t> hmap(256, -1);
     std::vector<vk::BufferCopy> copies;
@@ -9914,6 +9976,13 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
 
     vk_subbuffer d_ids_hot = d_ids;
     vk_subbuffer d_ids_cold = d_ids;
+    vk_subbuffer d_ind_cold = { nullptr, 0, 0 };
+    uint32_t ind_wg_x0 = 0;
+    uint32_t ind_wg_x1 = 0;
+    static const bool hot_indirect_en = []() {
+        const char * e = getenv("LLAMA_VK_HOT_INDIRECT");
+        return !e || atoi(e) != 0;
+    }();
     if (hot != nullptr) {
         if (!ctx->device->pipeline_split_expert_ids->compiled) {
             ggml_vk_load_shaders(ctx->device, ctx->device->pipeline_split_expert_ids);
@@ -9930,6 +9999,9 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
         static thread_local int               last_layer = -1;
         static thread_local vk_subbuffer      last_hot_sub;
         static thread_local vk_subbuffer      last_cold_sub;
+        static thread_local vk_subbuffer      last_ind_sub;
+        static thread_local uint32_t          last_wg_x0 = 0;
+        static thread_local uint32_t          last_wg_x1 = 0;
         const char * bp_cur = strstr(src0->name, "blk.");
         const int cur_layer = bp_cur ? atoi(bp_cur + 4) : -1;
         const bool same_split = (subctx->s->buffer->buf == last_cb &&
@@ -9940,21 +10012,44 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
         if (same_split) {
             d_ids_hot  = last_hot_sub;
             d_ids_cold = last_cold_sub;
+            d_ind_cold = last_ind_sub;
+            ind_wg_x0  = last_wg_x0;
+            ind_wg_x1  = last_wg_x1;
         } else {
             const uint32_t n_ids_packed = (uint32_t)(nei0 * nei1);
-            const size_t base_off = (size_t)hot_ring_slot * (2 * VK_HOT_RING_HALF);
+            const size_t base_off = (size_t)hot_ring_slot * VK_HOT_RING_STRIDE;
             d_ids_hot  = { hot_ring, base_off,                    VK_HOT_RING_HALF };
             d_ids_cold = { hot_ring, base_off + VK_HOT_RING_HALF, VK_HOT_RING_HALF };
-            const std::array<uint32_t, 4> sp_pc = { (uint32_t)nei0, (uint32_t)nei1, nbi1, (uint32_t)src0->ne[2] };
+            d_ind_cold = { hot_ring, base_off + 2 * VK_HOT_RING_HALF, 256 };
+            if (hot_indirect_en && groups_z == 1 && n_ids_packed <= 64u) {
+                ind_wg_x0 = CEIL_DIV(groups_x, dmmv->wg_denoms[0]);
+                ind_wg_x1 = ind_wg_x0 * 4u;
+            }
+            const std::array<uint32_t, 7> sp_pc = {
+                (uint32_t)nei0, (uint32_t)nei1, nbi1, (uint32_t)src0->ne[2],
+                ggml_vk_hot_dump_enabled() ? 1u : 0u, ind_wg_x0, ind_wg_x1
+            };
             ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_split_expert_ids,
                 {
                     d_ids,
                     vk_subbuffer{ hot->hot_map_buf, 0, 256 * sizeof(int32_t) },
                     d_ids_hot,
                     d_ids_cold,
+                    vk_subbuffer{ hot->count_buf, hot->count_off, 256 * sizeof(uint32_t) },
+                    d_ind_cold,
                 },
                 sp_pc, { n_ids_packed, 1, 1 });
-            ggml_vk_sync_buffers(ctx, subctx);
+            if (ind_wg_x0 != 0u) {
+                vk::MemoryBarrier ind_bar(
+                    vk::AccessFlagBits::eShaderWrite,
+                    vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eIndirectCommandRead);
+                subctx->s->buffer->buf.pipelineBarrier(
+                    vk::PipelineStageFlagBits::eComputeShader,
+                    vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eDrawIndirect,
+                    {}, 1, &ind_bar, 0, nullptr, 0, nullptr);
+            } else {
+                ggml_vk_sync_buffers(ctx, subctx);
+            }
             last_cb       = subctx->s->buffer->buf;
             last_desc_idx = ctx->descriptor_set_idx;
             last_ids_buf  = d_ids.buffer->buffer;
@@ -9962,11 +10057,14 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
             last_layer    = cur_layer;
             last_hot_sub  = d_ids_hot;
             last_cold_sub = d_ids_cold;
+            last_ind_sub  = d_ind_cold;
+            last_wg_x0    = ind_wg_x0;
+            last_wg_x1    = ind_wg_x1;
         }
     }
 
     const uint32_t pass_nbi1 = (hot != nullptr) ? (uint32_t)nei0 : nbi1;
-    auto dispatch_id_pass = [&](const vk_subbuffer & pass_X, const vk_subbuffer & pass_ids) {
+    auto dispatch_id_pass = [&](const vk_subbuffer & pass_X, const vk_subbuffer & pass_ids, bool try_indirect) {
         // Fold nei1 into gl_WorkGroupID.z when groups_z == 1 to eliminate per-token dispatches and share experts in L2.
         if (groups_z == 1 && nei1 > 1) {
             const vk_mat_vec_id_push_constants pc = {
@@ -9975,16 +10073,43 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
                 fusion_flags,
                 (uint32_t)nei0, (uint32_t)ne11, 0xFFFFFFFFu, pass_nbi1
             };
-            ggml_vk_dispatch_pipeline(ctx, subctx, dmmv,
-                {
-                    pass_X,
-                    d_Y,
-                    d_D,
-                    d_F0,
-                    d_F1,
-                    pass_ids,
-                },
-                pc, { groups_x, (uint32_t)nei0, (uint32_t)nei1 });
+            const uint32_t cur_wg_x = CEIL_DIV(groups_x, dmmv->wg_denoms[0]);
+            if (try_indirect && ind_wg_x0 != 0u && d_ind_cold.buffer != nullptr &&
+                (cur_wg_x == ind_wg_x0 || cur_wg_x == ind_wg_x1)) {
+                const vk::DeviceSize ioff = d_ind_cold.offset + (cur_wg_x == ind_wg_x0 ? 0u : 12u);
+                ggml_vk_dispatch_pipeline_indirect(ctx, subctx, dmmv,
+                    { pass_X, d_Y, d_D, d_F0, d_F1, pass_ids },
+                    pc, d_ind_cold.buffer->buffer, ioff);
+            } else {
+                ggml_vk_dispatch_pipeline(ctx, subctx, dmmv,
+                    {
+                        pass_X,
+                        d_Y,
+                        d_D,
+                        d_F0,
+                        d_F1,
+                        pass_ids,
+                    },
+                    pc, { groups_x, (uint32_t)nei0, (uint32_t)nei1 });
+            }
+        } else if (groups_z == 1 && nei1 == 1 && try_indirect && ind_wg_x0 != 0u && d_ind_cold.buffer != nullptr) {
+            const vk_mat_vec_id_push_constants pc = {
+                (uint32_t)ne00, (uint32_t)ne10, (uint32_t)ne10, (uint32_t)ne01,
+                stride_batch_x, stride_batch_y, (uint32_t)(ne20 * ne21),
+                fusion_flags,
+                (uint32_t)nei0, (uint32_t)ne11, 0u, pass_nbi1
+            };
+            const uint32_t cur_wg_x = CEIL_DIV(groups_x, dmmv->wg_denoms[0]);
+            if (cur_wg_x == ind_wg_x0 || cur_wg_x == ind_wg_x1) {
+                const vk::DeviceSize ioff = d_ind_cold.offset + (cur_wg_x == ind_wg_x0 ? 0u : 12u);
+                ggml_vk_dispatch_pipeline_indirect(ctx, subctx, dmmv,
+                    { pass_X, d_Y, d_D, d_F0, d_F1, pass_ids },
+                    pc, d_ind_cold.buffer->buffer, ioff);
+            } else {
+                ggml_vk_dispatch_pipeline(ctx, subctx, dmmv,
+                    { pass_X, d_Y, d_D, d_F0, d_F1, pass_ids },
+                    pc, { groups_x, (uint32_t)nei0, groups_z });
+            }
         } else {
             // Loop over the batch dimension
             for (uint32_t expert_i1 = 0; expert_i1 < nei1; ++expert_i1) {
@@ -10009,11 +10134,11 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
     };
 
     if (hot != nullptr) {
-        // Disjoint output slices: Pass 1 (VRAM hot experts) and Pass 2 (GTT cold experts) run without an inter-pass barrier!
-        dispatch_id_pass({ hot->hot_buf, 0, hot->hot_buf->size }, d_ids_hot);
-        dispatch_id_pass(d_X, d_ids_cold);
+        // Disjoint output slices: Pass 1 (VRAM hot experts) and Pass 2 (GTT cold experts, indirect-skipped when 0 cold) run without an inter-pass barrier!
+        dispatch_id_pass({ hot->hot_buf, 0, hot->hot_buf->size }, d_ids_hot, false);
+        dispatch_id_pass(d_X, d_ids_cold, true);
     } else {
-        dispatch_id_pass(d_X, d_ids);
+        dispatch_id_pass(d_X, d_ids, false);
     }
 
     if (x_non_contig) {

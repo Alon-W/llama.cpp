@@ -2,38 +2,68 @@
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
-layout(binding = 0) readonly  buffer InIds   { int ids_in[];   };
-layout(binding = 1) readonly  buffer HotMap  { int hot_map[];  };
-layout(binding = 2) writeonly buffer OutHot  { int ids_hot[];  };
-layout(binding = 3) writeonly buffer OutCold { int ids_cold[]; };
+layout(binding = 0) readonly  buffer InIds    { int  ids_in[];     };
+layout(binding = 1) readonly  buffer HotMap   { int  hot_map[];    };
+layout(binding = 2) writeonly buffer OutHot   { int  ids_hot[];    };
+layout(binding = 3) writeonly buffer OutCold  { int  ids_cold[];   };
+layout(binding = 4)           buffer Counts   { uint exp_counts[]; };
+layout(binding = 5) writeonly buffer Indirect { uint cold_ind[];   };
 
 layout(push_constant) uniform PC {
     uint nei0;
     uint nei1;
     uint nbi1;
     uint n_exp;
+    uint count_en;
+    uint wg_x0;
+    uint wg_x1;
 } p;
+
+shared uint s_has_cold;
 
 void main() {
     uint i = gl_GlobalInvocationID.x;
     uint total = p.nei0 * p.nei1;
-    if (i >= total) {
-        return;
+    if (p.wg_x0 != 0u && gl_LocalInvocationID.x == 0u) {
+        s_has_cold = 0u;
     }
-    uint tok = i / p.nei0;
-    uint s   = i - tok * p.nei0;
-    int e = ids_in[tok * p.nbi1 + s];
-    if (e < 0 || uint(e) >= p.n_exp) {
-        ids_hot[i]  = e;
-        ids_cold[i] = -2;
-        return;
+    if (p.wg_x0 != 0u) {
+        barrier();
     }
-    int slot = hot_map[e];
-    if (slot >= 0) {
-        ids_hot[i]  = slot;
-        ids_cold[i] = -2;
-    } else {
-        ids_hot[i]  = -2;
-        ids_cold[i] = e;
+    if (i < total) {
+        uint tok = i / p.nei0;
+        uint s   = i - tok * p.nei0;
+        int e = ids_in[tok * p.nbi1 + s];
+        if (e < 0 || uint(e) >= p.n_exp) {
+            ids_hot[i]  = e;
+            ids_cold[i] = -2;
+        } else {
+            if (p.count_en != 0u) {
+                atomicAdd(exp_counts[e], 1u);
+            }
+            int slot = hot_map[e];
+            if (slot >= 0) {
+                ids_hot[i]  = slot;
+                ids_cold[i] = -2;
+            } else {
+                ids_hot[i]  = -2;
+                ids_cold[i] = e;
+                if (p.wg_x0 != 0u) {
+                    s_has_cold = 1u;
+                }
+            }
+        }
+    }
+    if (p.wg_x0 != 0u) {
+        barrier();
+        if (gl_LocalInvocationID.x == 0u) {
+            uint m = s_has_cold;
+            cold_ind[0] = m * p.wg_x0;
+            cold_ind[1] = p.nei0;
+            cold_ind[2] = p.nei1;
+            cold_ind[3] = m * p.wg_x1;
+            cold_ind[4] = p.nei0;
+            cold_ind[5] = p.nei1;
+        }
     }
 }
