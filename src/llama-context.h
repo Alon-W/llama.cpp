@@ -466,7 +466,7 @@ private:
         std::array<llm_graph_result_ptr, 2> gf_res_prev;
         llm_graph_result *                  gf_res_prev_active = nullptr;
     };
-    std::array<small_sched_slot, 6> small_scheds;
+    std::array<small_sched_slot, 8> small_scheds;
     void small_sched_swap(int slot);
     void reset_graph_results_alt();
 

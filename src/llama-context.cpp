@@ -2194,13 +2194,13 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 }
 
 int llama_context::decode(const llama_batch_ext & batch_inp) {
-    // hc59/hc83: per-n_tokens small-batch scheduler cache (n_tokens = 1..6) so alternating decode/draft
-    // batch sizes never rebuild Vulkan graphs. Only swap after primary sched_reserve() has run so
-    // small_scheds never allocate worst-case ub=512 buffers.
+    // hc59/hc83/hc93: per-n_tokens small-batch scheduler cache (n_tokens = 1..8) so alternating decode/draft
+    // batch sizes never rebuild Vulkan graphs (covers DFlash2 block_size=8 verify/draft). Only swap after
+    // primary sched_reserve() has run so small_scheds never allocate worst-case ub=512 buffers.
     static const bool dual_env      = getenv("LLAMA_MTP_DUAL_SCHED") != nullptr;
     static const bool small_tgt_env = []() { const char * e = getenv("LLAMA_SMALL_SCHED_CACHE"); return e && atoi(e) != 0; }();
     const size_t n_tok_in = batch_inp.tokens.size();
-    const bool use_small_sched = memory && !sched_need_reserve && n_tok_in >= 1 && n_tok_in <= 6 &&
+    const bool use_small_sched = memory && !sched_need_reserve && n_tok_in >= 1 && n_tok_in <= 8 &&
         ((dual_env && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) ||
          (small_tgt_env && cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP));
     struct small_sched_guard {
