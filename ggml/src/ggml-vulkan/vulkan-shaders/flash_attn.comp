@@ -274,7 +274,12 @@ void main() {
                 }
                 if (max_mask <= NEG_FLT_MAX_OVER_2) {
                     if ((p.mask_n_head_log2 & SPARSE_UNION_BIT) != 0u) {
-                        break;
+                        // Only break on the true -1 end-of-list sentinel from fa_sparse_union4.
+                        // An overflowed tok_mask==0 block from fa_sparse_kv_remap must continue,
+                        // otherwise valid KV blocks after it are skipped (causing L==0 / NaN).
+                        if (data_sparse[sparse_base + j * Bc] < 0) {
+                            break;
+                        }
                     }
                     continue;
                 }

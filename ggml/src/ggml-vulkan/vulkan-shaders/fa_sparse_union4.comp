@@ -54,11 +54,8 @@ void main() {
                 continue;
             }
             const uint key = uint(c);
-            uint slot = (key * 2654435761u) >> 18u;
-            if (slot >= HT_SIZE) {
-                slot -= HT_SIZE;
-            }
-            for (uint probe = 0u; probe < 256u; ++probe) {
+            uint slot = (key * 2654435761u) % HT_SIZE;
+            for (uint probe = 0u; probe < HT_SIZE; ++probe) {
                 const uint prev = atomicCompSwap(ht_key[slot], 0xFFFFFFFFu, key);
                 if (prev == 0xFFFFFFFFu || prev == key) {
                     atomicOr(ht_mask[slot >> 3u], bit << ((slot & 7u) * 4u));

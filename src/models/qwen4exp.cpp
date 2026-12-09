@@ -505,13 +505,13 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     // make sure hc_init is in the same graph split as the first layer (-sm tensor)
     ggml_build_forward_expand(gf, res_hc);
 
-    static const bool dflash_mixed_tap = []() {
+    static const int dflash_mixed_tap = []() {
         const char * e = std::getenv("LLAMA_QWEN4_DFLASH_MIXED_TAP");
-        return !e || std::atoi(e) != 0;
+        return e ? std::atoi(e) : 1;
     }();
 
     for (int il = 0; il < n_layer; ++il) {
-        if (!dflash_mixed_tap && (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+        if (dflash_mixed_tap == 0 && (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
             res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
             cb(res->t_layer_inp[il], "layer_inp", il);
             ggml_build_forward_expand(gf, res->t_layer_inp[il]);
@@ -530,9 +530,12 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                 il);
         ggml_tensor * cur = attn_mix.cur;
 
-        if (dflash_mixed_tap && il > 0 && (size_t) (il - 1) < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il - 1]) {
+        if (dflash_mixed_tap == 1 && il > 0 && (size_t) (il - 1) < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il - 1]) {
             res->t_layer_inp[il - 1] = cur;
             cb(res->t_layer_inp[il - 1], "layer_inp", il - 1);
+        } else if (dflash_mixed_tap == 2 && (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+            res->t_layer_inp[il] = cur;
+            cb(res->t_layer_inp[il], "layer_inp", il);
         }
 
         ggml_build_forward_expand(gf, cur);
