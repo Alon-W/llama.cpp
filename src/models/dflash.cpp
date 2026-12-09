@@ -503,14 +503,18 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
 
 ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
     const auto [output, output_s] = get_lm_head(*this, model);
-    // LLAMA_DFLASH_HEAD_TOPK="pattern=K,..." (pattern matched against the draft's general.name, empty = any):
+    // LLAMA_DFLASH_HEAD_TOPK="pattern=K,..." or "K" (pattern matched against the draft's general.name, empty = any):
     // score only the first K vocab rows of the shared target head (Qwen BPE ids ~ frequency order), as
-    // LLAMA_MTP_HEAD_TOPK does for MTP. Pruned ids get -1e4 so they are never drafted; the target still
-    // verifies against the full vocab, so output is unchanged. Not for DFlash2 (selector) or d2t exports.
+    // LLAMA_MTP_HEAD_TOPK does for MTP. For DFlash2 (selector), keeps the pruned [K, n_tokens] tensor
+    // directly so ggml_top_k also runs over K rows instead of full n_vocab; the target still verifies
+    // against the full vocab, so output is lossless. Not for d2t exports.
     const int64_t topk = [&]() -> int64_t {
         const char * e = getenv("LLAMA_DFLASH_HEAD_TOPK");
-        if (!e || !*e || model.dflash_selector_hidden || model.d2t || !loras->empty()) { return 0; }
+        if (!e || !*e || model.d2t || !loras->empty()) { return 0; }
         const std::string s(e);
+        if (s.find('=') == std::string::npos) {
+            return atoll(s.c_str());
+        }
         for (size_t pos = 0; pos <= s.size();) {
             const size_t next = std::min(s.find(',', pos), s.size());
             const std::string tok = s.substr(pos, next - pos);
@@ -529,10 +533,12 @@ ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
         if (output_s) {
             cur = ggml_mul(ctx0, cur, ggml_view_1d(ctx0, output_s, topk, 0));
         }
-        // shift up, zero-pad the tail, shift back: kept logits unchanged, pruned = -1e4
-        cur = ggml_scale_bias(ctx0, cur, 1.0f, 1e4f);
-        cur = ggml_pad(ctx0, cur, n_vocab_h - topk, 0, 0, 0);
-        cur = ggml_scale_bias(ctx0, cur, 1.0f, -1e4f);
+        if (!model.dflash_selector_hidden) {
+            // shift up, zero-pad the tail, shift back: kept logits unchanged, pruned = -1e4
+            cur = ggml_scale_bias(ctx0, cur, 1.0f, 1e4f);
+            cur = ggml_pad(ctx0, cur, n_vocab_h - topk, 0, 0, 0);
+            cur = ggml_scale_bias(ctx0, cur, 1.0f, -1e4f);
+        }
     } else {
         cur = build_lora_mm(output, cur, output_s);
     }

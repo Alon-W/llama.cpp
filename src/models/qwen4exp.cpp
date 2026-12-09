@@ -650,7 +650,15 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     ggml_tensor * inp_pos     = build_inp_pos();
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
-    ggml_tensor * h_norm = build_norm(ggml_reshape_3d(ctx0, h, n_embd, hc, n_tokens), layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
+    static const bool mtp_pooled_hnorm = []() {
+        const char * e = std::getenv("LLAMA_QWEN4_MTP_POOLED_HNORM");
+        return e && std::atoi(e) != 0;
+    }();
+    ggml_tensor * h_norm = mtp_pooled_hnorm
+        ? ggml_reshape_3d(ctx0,
+                build_norm(h, ggml_reshape_1d(ctx0, layer.nextn.hnorm, n_embd * hc), nullptr, LLM_NORM_RMS, il),
+                n_embd, hc, n_tokens)
+        : build_norm(ggml_reshape_3d(ctx0, h, n_embd, hc, n_tokens), layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
     cb(h_norm, "mtp_hnorm", il);
 
     ggml_tensor * e_norm = build_norm(tok_embd, layer.nextn.enorm, nullptr, LLM_NORM_RMS, il);

@@ -206,6 +206,11 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     g.cb(packed, "dflash2_lattice", -1);
     res->t_h_nextn = packed;
     ggml_build_forward_expand(g.gf, packed);
+    if (res->t_logits && res->t_logits->ne[0] != (int64_t) model.vocab.n_tokens()) {
+        // Pruned head logits are only consumed by the selector above; clear t_logits
+        // so llama_context never attempts a full-vocab host copy on them.
+        res->t_logits = nullptr;
+    }
 }
 
 llama_model_dflash::graph_dflash2::graph_dflash2(const llm_graph_params & params) : graph_base(params) {
