@@ -9545,9 +9545,11 @@ struct vk_hot_expert_state {
     bool enabled = false;
     std::string dump_path;
     uint32_t k_hot = 0;
+    size_t budget_bytes = 0;
     int max_layer = 63;
     std::unordered_map<int, std::vector<int>> layer_order;
     std::unordered_map<int, uint32_t> layer_k;
+    std::unordered_map<int, uint32_t> auto_layer_k;
     std::unordered_map<const ggml_tensor *, vk_hot_expert_entry> entries;
     std::unordered_map<vk_device_struct *, vk_buffer> ids_ring;
     std::unordered_map<vk_device_struct *, vk_buffer> counts_buf;
@@ -9596,6 +9598,9 @@ static void ggml_vk_hot_experts_evict_buffer(ggml_backend_buffer_t buffer) {
             ++it;
         }
     }
+    if (st.entries.empty()) {
+        st.auto_layer_k.clear();
+    }
 }
 
 static const vk_hot_expert_entry * ggml_vk_get_hot_experts(
@@ -9607,6 +9612,12 @@ static const vk_hot_expert_entry * ggml_vk_get_hot_experts(
         st.initialized = true;
         if (const char * dp = getenv("LLAMA_VK_HOT_DUMP"); dp && *dp) {
             st.dump_path = dp;
+        }
+        if (const char * bm = getenv("LLAMA_VK_HOT_BUDGET_MIB"); bm && *bm) {
+            long v = atol(bm);
+            if (v > 0) {
+                st.budget_bytes = (size_t)v * 1024ULL * 1024ULL;
+            }
         }
         const char * e = getenv("LLAMA_VK_HOT_EXPERTS");
         if (e && *e) {
@@ -9679,6 +9690,17 @@ static const vk_hot_expert_entry * ggml_vk_get_hot_experts(
     auto kit = st.layer_k.find(il);
     if (kit != st.layer_k.end()) {
         req_k = kit->second;
+    } else if (st.budget_bytes > 0) {
+        auto ait = st.auto_layer_k.find(il);
+        if (ait != st.auto_layer_k.end()) {
+            req_k = ait->second;
+        } else {
+            const size_t per_tensor = st.budget_bytes / (size_t)(3 * (st.max_layer + 1));
+            const size_t exp_b = src0->nb[2];
+            uint32_t ak = exp_b > 0 ? (uint32_t)std::min<uint64_t>(232ULL, std::max<uint64_t>(1ULL, per_tensor / exp_b)) : st.k_hot;
+            st.auto_layer_k[il] = ak;
+            req_k = ak;
+        }
     }
     if (req_k == 0 || oit == st.layer_order.end() || oit->second.size() < req_k) {
         return nullptr;
@@ -9703,6 +9725,10 @@ static const vk_hot_expert_entry * ggml_vk_get_hot_experts(
     }
 
     const uint32_t K = std::min<uint32_t>(req_k, (uint32_t)src0->ne[2]);
+    if (st.entries.empty() && st.budget_bytes > 0) {
+        std::cerr << "ggml_vulkan: hc103 hot-expert budget=" << (st.budget_bytes >> 20)
+                  << " MiB L" << il << " exp=" << (src0->nb[2] >> 10) << " KiB -> auto K=" << K << std::endl;
+    }
     const size_t exp_bytes = src0->nb[2];
     vk_hot_expert_entry entry;
     entry.src_buf = src0->buffer;
