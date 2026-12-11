@@ -2451,23 +2451,16 @@ void common_prompt_checkpoint::update_pos(
 }
 
 // hc105: a fresh multi-MiB buffer page-faults (kernel zeroing) during the checkpoint memcpy: 6-33 ms for 73 MiB instead of
-// ~3 ms into warm memory. LLAMA_STATE_PREFAULT=1 keeps one warm spare of the current size class and refills it off the critical
-// path. Large buffers are allocated at their 8 MiB size class, so checkpoints and the slightly larger prompt-cache saves share
-// one class and any freed buffer can become the spare
+// ~3 ms into warm memory. LLAMA_STATE_PREFAULT=1 keeps one warm spare of the last large size and refills it off the critical path
 static struct {
     std::mutex mtx;
-    size_t     size    = 0;       // pooled size class: a class seen again within two requests
-    size_t     last[2] = {0, 0};  // classes of the last two large requests
+    size_t     size    = 0;       // pooled size: a large size seen again within two requests
+    size_t     last[2] = {0, 0};  // last two large sizes requested
     void *     spare   = nullptr; // warm buffer of `size` bytes
     bool       filling = false;
 } g_state_pool;
 
-static constexpr size_t state_pool_min   = 16u << 20;
-static constexpr size_t state_pool_class = 8u << 20;
-
-static size_t state_pool_size(size_t n_bytes) {
-    return (n_bytes + state_pool_class - 1) / state_pool_class * state_pool_class;
-}
+static constexpr size_t state_pool_min = 16u << 20;
 
 static bool state_pool_enabled() {
     static const bool en = getenv("LLAMA_STATE_PREFAULT") != nullptr;
@@ -2492,7 +2485,6 @@ void * common_state_alloc(size_t n_bytes) {
     if (!state_pool_enabled() || n_bytes < state_pool_min) {
         return ::operator new(n_bytes);
     }
-    n_bytes = state_pool_size(n_bytes);
     void * p     = nullptr;
     void * stale = nullptr;
     bool refill  = false;
@@ -2527,7 +2519,7 @@ void common_state_free(void * p, size_t n_bytes) {
     if (p != nullptr && state_pool_enabled() && n_bytes >= state_pool_min) {
         // a freed buffer is already warm: keep it as the spare when one is missing
         std::lock_guard<std::mutex> lock(g_state_pool.mtx);
-        if (g_state_pool.spare == nullptr && g_state_pool.size == state_pool_size(n_bytes)) {
+        if (g_state_pool.spare == nullptr && g_state_pool.size == n_bytes) {
             g_state_pool.spare = p;
             return;
         }
