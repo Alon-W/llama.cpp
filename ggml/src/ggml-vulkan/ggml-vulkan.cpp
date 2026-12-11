@@ -9695,6 +9695,18 @@ static const vk_hot_expert_entry * ggml_vk_get_hot_experts(
         if (ait != st.auto_layer_k.end()) {
             req_k = ait->second;
         } else {
+            if (st.auto_layer_k.empty()) {
+                // hc108: other processes (desktop) share VRAM; a fixed budget that overcommits gets buffers evicted to GTT (3x slower prefill)
+                if (const char * mm = getenv("LLAMA_VK_HOT_FREE_MARGIN_MIB"); mm && *mm) {
+                    size_t vfree = 0, vtotal = 0;
+                    ggml_backend_vk_get_device_memory((int) ctx->device->idx, &vfree, &vtotal);
+                    const size_t margin = (size_t) atol(mm) << 20;
+                    const size_t cap = vfree > margin ? vfree - margin : 0;
+                    std::cerr << "ggml_vulkan: hc108 hot budget " << (st.budget_bytes >> 20) << " MiB, free " << (vfree >> 20)
+                              << " MiB, margin " << (margin >> 20) << " MiB -> " << (std::min(st.budget_bytes, cap) >> 20) << " MiB" << std::endl;
+                    st.budget_bytes = std::max<size_t>(std::min(st.budget_bytes, cap), 1);
+                }
+            }
             const size_t per_tensor = st.budget_bytes / (size_t)(3 * (st.max_layer + 1));
             const size_t exp_b = src0->nb[2];
             uint32_t ak = exp_b > 0 ? (uint32_t)std::min<uint64_t>(232ULL, std::max<uint64_t>(1ULL, per_tensor / exp_b)) : st.k_hot;
