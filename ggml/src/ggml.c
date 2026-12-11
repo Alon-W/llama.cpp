@@ -6447,6 +6447,13 @@ static struct ggml_tensor * ggml_gated_delta_net_impl(
     return result;
 }
 
+void ggml_gated_delta_net_set_tail(struct ggml_tensor * gdn, int32_t n_tail) {
+    GGML_ASSERT(gdn->op == GGML_OP_GATED_DELTA_NET);
+    GGML_ASSERT(gdn->src[6] != NULL && ggml_get_op_params_i32(gdn, 2) == 0); // replay, not keep
+    GGML_ASSERT(n_tail >= 0 && n_tail < gdn->src[2]->ne[2]);
+    ggml_set_op_params_i32(gdn, 3, n_tail);
+}
+
 struct ggml_tensor * ggml_gated_delta_net_ext(
         struct ggml_context * ctx,
         struct ggml_tensor  * q,

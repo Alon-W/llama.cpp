@@ -183,7 +183,7 @@ void main() {
             }
         }
 
-        if (keep != 0) {
+        if (keep == 1u) {
             if (write_state_out) {
                 if (!(n_r == 0u && src_row == dst_row)) {
                     [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
@@ -255,6 +255,19 @@ void main() {
 
         attn_off += S_V * H;
 
+        // keep = n_tail << 1: commit the state after the first n_tokens - n_tail tokens
+        if (REPLAY != 0 && keep > 1u && t + 1u + (keep >> 1u) == n_tokens) {
+            if (write_state_out) {
+                [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+                    data_state[state_dst_base + col * S_V + row_index(r, lane)] = s_shard[r];
+                }
+            } else {
+                [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+                    data_dst[s_off + state_out_base + col * S_V + row_index(r, lane)] = s_shard[r];
+                }
+            }
+        }
+
         if (K > 1u) {
             const int target_slot = int(n_tokens) - 1 - int(t);
             if (target_slot >= 0 && target_slot < int(K)) {
@@ -266,7 +279,7 @@ void main() {
         }
     }
 
-    // replay with keep: the state output is the state after the replay
+    // replay with keep: the state output is the state after the replay (keep == 1) or inside the loop (n_tail)
     if (K == 1u && !(REPLAY != 0 && keep != 0)) {
         if (write_state_out) {
             [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {

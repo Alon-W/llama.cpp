@@ -5657,15 +5657,16 @@ struct test_gated_delta_net_replay : public test_case {
     const bool    keep;
     const bool    use_ids;
     const int64_t n_cells;
+    const int32_t n_tail; // ggml_gated_delta_net_set_tail, needs !keep
 
     std::string vars() override {
-        return VARS_TO_STR8(head_count, head_size, n_seq_tokens, n_seqs, n_pend, keep, use_ids, n_cells);
+        return VARS_TO_STR9(head_count, head_size, n_seq_tokens, n_seqs, n_pend, keep, use_ids, n_cells, n_tail);
     }
 
     test_gated_delta_net_replay(int64_t head_count = 4, int64_t head_size = 32, int64_t n_seq_tokens = 4, int64_t n_seqs = 1,
-            int64_t n_pend = 4, bool keep = true, bool use_ids = false, int64_t n_cells = 1)
+            int64_t n_pend = 4, bool keep = true, bool use_ids = false, int64_t n_cells = 1, int32_t n_tail = 0)
         : head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs),
-          n_pend(n_pend), keep(keep), use_ids(use_ids), n_cells(use_ids ? n_cells : n_seqs) {}
+          n_pend(n_pend), keep(keep), use_ids(use_ids), n_cells(use_ids ? n_cells : n_seqs), n_tail(n_tail) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const ggml_type type = GGML_TYPE_F32;
@@ -5683,12 +5684,18 @@ struct test_gated_delta_net_replay : public test_case {
         ggml_set_name(pk, "pk"); ggml_set_name(pgb, "pgb");
         ggml_tensor * n_rep = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_seqs);
         ggml_set_name(n_rep, "n_rep");
+        ggml_tensor * out = nullptr;
         if (use_ids) {
             ggml_tensor * ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_seqs);
             ggml_set_name(ids, "ids");
-            return ggml_gated_delta_net_ext_ids(ctx, q, k, v, g, beta, state, pk, pv, pgb, n_rep, keep, ids);
+            out = ggml_gated_delta_net_ext_ids(ctx, q, k, v, g, beta, state, pk, pv, pgb, n_rep, keep, ids);
+        } else {
+            out = ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, state, pk, pv, pgb, n_rep, keep);
         }
-        return ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, state, pk, pv, pgb, n_rep, keep);
+        if (n_tail > 0) {
+            ggml_gated_delta_net_set_tail(out, n_tail);
+        }
+        return out;
     }
 
     void initialize_tensors(ggml_context * ctx) override {
@@ -14215,6 +14222,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_gated_delta_net_replay(4, 64, 1, 3, 4, keep, ids, 7));
             test_cases.emplace_back(new test_gated_delta_net_replay(6, 128, 3, 2, 3, keep, ids, 4));
         }
+        // n_tail: commit the state a few tokens before the end of a longer ubatch
+        test_cases.emplace_back(new test_gated_delta_net_replay(4, 32,  8,  1, 4, false, ids, 5, 4));
+        test_cases.emplace_back(new test_gated_delta_net_replay(8, 128, 12, 1, 6, false, ids, 3, 4));
+        test_cases.emplace_back(new test_gated_delta_net_replay(8, 128, 6,  1, 6, false, ids, 3, 5));
+        test_cases.emplace_back(new test_gated_delta_net_replay(4, 64,  7,  2, 4, false, ids, 4, 1));
     }
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 1, 1));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 16, 1, 1));

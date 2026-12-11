@@ -11186,12 +11186,14 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
     const ggml_tensor * src_n_rep = dst->src[9];
     const int64_t n_pend = src_pk ? ggml_get_op_params_i32(dst, 1) : 0;
     const bool    keep   = src_pk && ggml_get_op_params_i32(dst, 2) != 0;
+    // n_tail: the committed state is the one after the first n_tokens - n_tail new tokens
+    const int64_t n_tail = src_pk ? ggml_get_op_params_i32(dst, 3) : 0;
 
-    const int64_t per_thread = S_v + (K > 1 || keep ? S_v * S_v : 0);
+    const int64_t per_thread = S_v + (K > 1 || keep || n_tail ? S_v * S_v : 0);
     const int ith = params->ith;
 
     float * delta       = (float *)params->wdata + ith * per_thread + CACHE_LINE_SIZE_F32;
-    float * state_work  = K > 1 || keep ? (delta + S_v) : nullptr;
+    float * state_work  = K > 1 || keep || n_tail ? (delta + S_v) : nullptr;
 
     // output layout: [attn_scores | new_states]
     // attn_scores: S_v * H * n_tokens * n_seqs    floats
@@ -11225,7 +11227,7 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
 
         // For K=1, write directly to the single output slot to avoid an extra memcpy at the end.
         // For K>1, work in scratch and copy out per-token when the slot is in range.
-        float * s_out = (K > 1 || keep)
+        float * s_out = (K > 1 || keep || n_tail)
             ? state_work
             : state_out_base + (iv3 * H + iv1) * S_v * S_v;
 
@@ -11325,6 +11327,10 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
             }
 
             attn_data += S_v * H; // advance to next token
+
+            if (n_tail && t == n_tokens - n_tail - 1) {
+                memcpy(state_out_base + (iv3 * H + iv1) * S_v * S_v, s_out, S_v * S_v * sizeof(float));
+            }
 
             if (K > 1) {
                 const int64_t target_slot = n_tokens - 1 - t;
