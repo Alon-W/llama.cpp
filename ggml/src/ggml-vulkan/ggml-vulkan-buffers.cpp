@@ -437,7 +437,7 @@ static void ggml_vk_submit_sync(vk_device & device, vk_context & subctx) {
         n_out += cpy.n;
     }
     if (timing && n_out >= (16u << 20)) {
-        GGML_LOG_INFO("hc105 vk readback %.2f MiB in %zu copies: gpu %.2f ms memcpy %.2f ms\n", n_out/1048576.0,
+        fprintf(stderr, "hc105 vk readback %.2f MiB in %zu copies: gpu %.2f ms memcpy %.2f ms\n", n_out/1048576.0,
                       subctx->out_memcpys.size(), (t1 - t0)/1000.0, (ggml_time_us() - t1)/1000.0);
     }
 }

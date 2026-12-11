@@ -2942,6 +2942,8 @@ private:
         static const bool ckpt_timing = std::getenv("LLAMA_CKPT_TIMING") != nullptr;
         const int64_t ts = ggml_time_us();
         if (ckpt_timing) { llama_synchronize(ctx_tgt); }
+        const int64_t tsd = ggml_time_us();
+        if (ckpt_timing && ctx_dft) { llama_synchronize(ctx_dft); }
         const int64_t t0 = ggml_time_us();
         cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         const int64_t t1 = ggml_time_us();
@@ -2950,8 +2952,8 @@ private:
         // stash the draft's speculative state with the checkpoint
         common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
         if (ckpt_timing) {
-            SLT_INF(slot, "hc105 ckpt n_tokens=%" PRId64 " sync %.2f ms tgt %.2f ms (%.2f MiB) dft %.2f ms (%.2f MiB) spec %.2f ms (%zu B)\n",
-                    cur.n_tokens, (t0 - ts)/1000.0, (t1 - t0)/1000.0, cur.data_tgt.size()/1048576.0, (t2 - t1)/1000.0, cur.data_dft.size()/1048576.0,
+            SLT_INF(slot, "hc105 ckpt n_tokens=%" PRId64 " sync %.2f ms dsync %.2f ms tgt %.2f ms (%.2f MiB) dft %.2f ms (%.2f MiB) spec %.2f ms (%zu B)\n",
+                    cur.n_tokens, (tsd - ts)/1000.0, (t0 - tsd)/1000.0, (t1 - t0)/1000.0, cur.data_tgt.size()/1048576.0, (t2 - t1)/1000.0, cur.data_dft.size()/1048576.0,
                     (ggml_time_us() - t2)/1000.0, cur.data_spec.size());
         }
 
