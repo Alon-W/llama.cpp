@@ -129,6 +129,14 @@ LLAMA_API void llama_model_set_attn_rot(struct llama_model * model, bool value);
 // See https://github.com/ggml-org/llama.cpp/pull/29831 for details
 // A run of entries with the same value is one span, spans must be separated by entries with value 0
 // An option belongs to the last question before it
+// rs_replay (recurrent GDN state): the next llama_decode commits the state n_tail tokens before the end of its last
+// ubatch and keeps the last n_tail tokens pending, so a checkpoint taken after the decode can be rolled back to
+// n - n_tail with seq_rm. Applies only when that ubatch is single-seq and longer than max(n_tail, n_rs_seq + 1).
+LLAMA_API void llama_set_rs_tail(struct llama_context * ctx, uint32_t n_tail);
+
+// how many tokens the state after the last ubatch of the last llama_decode can be rolled back by
+LLAMA_API uint32_t llama_get_rs_rollback(const struct llama_context * ctx);
+
 enum llama_decision_order {
     LLAMA_DECISION_ORDER_NONE            = 0, // not read by the head
     LLAMA_DECISION_ORDER_QUESTION_NOUL   = 1, // text of a question

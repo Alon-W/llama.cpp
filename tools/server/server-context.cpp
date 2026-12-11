@@ -1,4 +1,5 @@
 #include "server-context.h"
+#include "../../src/llama-ext.h" // staging API: llama_set_rs_tail
 #include <atomic>
 #include <thread>
 #include "base64.hpp"
@@ -322,6 +323,9 @@ struct server_slot {
     int32_t n_ctx   = 0;  // context size per slot
     int32_t n_keep  = 0;
     int32_t i_batch = -1;
+
+    // hc105: LLAMA_CKPT_TAIL, create the "4 before end" checkpoint after the prompt decode
+    uint32_t ckpt_tail = 0;
 
     // effective generation limit for the current task, -1 means unlimited
     int32_t n_predict_max = -1;
@@ -4664,6 +4668,9 @@ private:
 
                             bool should_break = false;
                             for (int offset : checkpoint_offsets) {
+                                if (offset == 4 && use_ckpt_tail()) {
+                                    continue; // the decode keeps the last 4 tokens pending instead (llama_set_rs_tail)
+                                }
                                 const int n_last = std::min(n_batch, offset);
                                 if (slot.task->n_tokens() == slot.prompt.n_tokens() + n_last) {
                                     should_break = true;
@@ -4702,6 +4709,11 @@ private:
 
                         slot.stats.n_gen = 0;
                         slot.i_batch     = batch.size() - 1;
+
+                        if (do_checkpoint && use_ckpt_tail() && slot.task->n_tokens() > 4) {
+                            slot.ckpt_tail = 4;
+                            llama_set_rs_tail(ctx_tgt, slot.ckpt_tail);
+                        }
 
                         slot.init_sampler();
                     } else {
@@ -4947,11 +4959,38 @@ private:
         return true;
     }
 
+    // hc105: single-slot rs_replay targets only, the tail is applied to the last ubatch of the decode
+    bool use_ckpt_tail() const {
+        static const bool env = std::getenv("LLAMA_CKPT_TAIL") != nullptr;
+        return env && slots.size() == 1 && ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && llama_n_rs_seq(ctx_tgt) + 1 >= 4;
+    }
+
     void post_decode(int32_t n_batch_tokens, int32_t off) {
         // for checking if a given batch index is inside the current sub-batch
         auto is_inside_view = [&](int32_t idx) {
             return idx >= off && idx < off + n_batch_tokens;
         };
+
+        // hc105: the prompt state now holds its last ckpt_tail tokens pending, checkpoint it as n_tokens - ckpt_tail
+        for (auto & slot : slots) {
+            if (slot.ckpt_tail == 0 || !is_inside_view(slot.i_batch)) {
+                continue;
+            }
+            const uint32_t n_tail = slot.ckpt_tail;
+            slot.ckpt_tail = 0;
+            if (llama_get_rs_rollback(ctx_tgt) < n_tail) {
+                SLT_WRN(slot, "tail checkpoint skipped, the last ubatch can roll back only %u tokens\n", llama_get_rs_rollback(ctx_tgt));
+                continue;
+            }
+            const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id) - (llama_pos) n_tail;
+            const llama_pos pos_min = std::min(llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id), pos_max);
+            create_checkpoint(slot, n_tail, pos_min, pos_max);
+            if (!slot.prompt.checkpoints.back()->data_spec.empty()) {
+                // shortcut: a speculative state is taken at the end of the prompt, not n_tail before it; drop the checkpoint
+                SLT_WRN(slot, "%s", "tail checkpoint dropped, the speculative state cannot be rewound\n");
+                slot.prompt.checkpoints.pop_back();
+            }
+        }
 
         // TODO @ngxson : it's tricky to make sub-batch compatible with common_sampler_sample_and_accept_n,
         // so for now we will throw an error in this case: https://github.com/ggml-org/llama.cpp/issues/24840

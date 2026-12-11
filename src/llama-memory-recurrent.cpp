@@ -727,6 +727,11 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
             // replay what the last ubatch left pending, then keep this ubatch pending if it can be rolled back
             cell.rs_rep  = cell.src >= 0 ? cell.rs_pend : 0;
             cell.rs_pend = cell.rs_max > 0 ? n_seq_tokens : 0;
+            if (ubatch.n_tail > 0) {
+                // tail: committed n_tail tokens before the end, the last n_tail tokens pending
+                cell.rs_max  = ubatch.n_tail;
+                cell.rs_pend = ubatch.n_tail;
+            }
         }
         cell.seq_id.clear();
         for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
@@ -1145,7 +1150,8 @@ bool llama_memory_recurrent::state_read_meta(llama_io_read_i & io, uint32_t cell
 
         for (uint32_t i = 0; i < cell_count; ++i) {
             cells[head + i].rs_pend = rs_pend[i];
-            cells[head + i].rs_max  = 0;
+            // a restored checkpoint can still drop its pending tokens (llama_set_rs_tail)
+            cells[head + i].rs_max  = rs_replay ? rs_pend[i] : 0;
         }
     } else {
         // whole KV cache restore

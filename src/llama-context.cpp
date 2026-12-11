@@ -2282,6 +2282,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         return -1;
     }
 
+    // one-shot request from llama_set_rs_tail, only for the GDN replay path
+    balloc->n_tail     = cparams.rs_replay ? rs_tail_next : 0;
+    balloc->n_tail_min = cparams.n_rs_seq + 1;
+    rs_tail_next       = 0;
+    rs_rollback_last   = 0;
+
     const uint32_t n_tokens_all  = balloc->get_n_tokens();
     const uint32_t n_outputs_all = balloc->get_n_outputs();
 
@@ -2598,7 +2604,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         n_outputs_prev += n_outputs;
         n_tokens_prev  += ubatch.n_tokens;
+
+        // how far the state after this ubatch can be rolled back (see llama_memory_recurrent::find_slot)
+        rs_rollback_last = ubatch.n_tail > 0 ? ubatch.n_tail :
+            (cparams.rs_replay && ubatch.n_seq_tokens >= 2 && ubatch.n_seq_tokens <= cparams.n_rs_seq + 1 ? ubatch.n_seq_tokens - 1 : 0);
     } while (mctx->next());
+
+    balloc->n_tail = 0;
 
     if (layer_inp_dev && ev_layer_inp_written) {
         ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);
@@ -4704,6 +4716,14 @@ uint32_t llama_n_seq_max(const llama_context * ctx) {
 
 uint32_t llama_n_rs_seq(const llama_context * ctx) {
     return ctx->get_cparams().n_rs_seq;
+}
+
+void llama_set_rs_tail(llama_context * ctx, uint32_t n_tail) {
+    ctx->rs_tail_next = n_tail;
+}
+
+uint32_t llama_get_rs_rollback(const llama_context * ctx) {
+    return ctx->rs_rollback_last;
 }
 
 const llama_model * llama_get_model(const llama_context * ctx) {

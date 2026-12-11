@@ -392,6 +392,12 @@ private:
     // reuse the batch_allocr to avoid unnecessary memory allocations
     std::unique_ptr<llama_batch_allocr> balloc;
 
+public:
+    uint32_t rs_tail_next     = 0; // llama_set_rs_tail
+    uint32_t rs_rollback_last = 0; // llama_get_rs_rollback
+
+private:
+
     uint32_t n_input_tensors = 0; // number of tensors marked as input during the last graph reserve
     uint32_t n_outputs = 0; // number of actually-used outputs in the current ubatch or last logical batch
 

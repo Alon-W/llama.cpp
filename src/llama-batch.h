@@ -85,6 +85,10 @@ struct llama_ubatch {
 
     // the llama_ubatch pointers above point to this data if set. otherwise - point to external non-owning data
     std::shared_ptr<data_t> data;
+
+    // rs_replay: commit the recurrent state n_tail tokens before the end of this ubatch and keep the last n_tail tokens
+    // pending (see llama_set_rs_tail)
+    uint32_t n_tail = 0;
 };
 
 // crash if a mixed ubatch reaches code that expects only tokens or only embd
@@ -210,6 +214,14 @@ private:
     // create the next ubatch based on the provided batch indices (idxs) and the number of sequence sets (n_seqs)
     // return llama_ubatch.n_tokens == 0 if the entire batch was consumed
     llama_ubatch ubatch_add(const std::vector<int32_t> & idxs, uint32_t n_seqs, bool equal_seqs);
+
+public:
+    // set by llama_context::decode: the single-seq ubatch holding the last token of the batch gets n_tail when it has
+    // more than n_tail_min tokens
+    uint32_t n_tail     = 0;
+    uint32_t n_tail_min = 0;
+
+private:
 
     // for debugging, start with LLAMA_BATCH_DEBUG=2
     void ubatch_print(const llama_ubatch & ubatch, int debug);
