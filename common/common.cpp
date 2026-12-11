@@ -26,6 +26,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <mutex>
 #include <random>
 #include <regex>
 #include <sstream>
@@ -2447,6 +2448,75 @@ void common_prompt_checkpoint::update_pos(
     this->n_tokens = n_tokens;
     this->pos_min  = pos_min;
     this->pos_max  = pos_max;
+}
+
+// hc105: a fresh multi-MiB buffer page-faults (kernel zeroing) during the checkpoint memcpy: 6-33 ms for 73 MiB instead of
+// ~3 ms into warm memory. LLAMA_STATE_PREFAULT=1 keeps one warm spare of the last large size and refills it off the critical path
+static struct {
+    std::mutex mtx;
+    size_t     size    = 0;       // last large size requested
+    void *     spare   = nullptr; // warm buffer of `size` bytes
+    bool       filling = false;
+} g_state_pool;
+
+static constexpr size_t state_pool_min = 16u << 20;
+
+static bool state_pool_enabled() {
+    static const bool en = getenv("LLAMA_STATE_PREFAULT") != nullptr;
+    return en;
+}
+
+static void state_pool_refill(size_t n) {
+    void * p = ::operator new(n);
+    memset(p, 0, n); // fault in every page now
+    {
+        std::lock_guard<std::mutex> lock(g_state_pool.mtx);
+        g_state_pool.filling = false;
+        if (g_state_pool.spare == nullptr && g_state_pool.size == n) {
+            g_state_pool.spare = p;
+            return;
+        }
+    }
+    ::operator delete(p);
+}
+
+void * common_state_alloc(size_t n_bytes) {
+    if (!state_pool_enabled() || n_bytes < state_pool_min) {
+        return ::operator new(n_bytes);
+    }
+    void * p     = nullptr;
+    void * stale = nullptr;
+    bool refill  = false;
+    {
+        std::lock_guard<std::mutex> lock(g_state_pool.mtx);
+        if (g_state_pool.size != n_bytes) {
+            stale = g_state_pool.spare;
+            g_state_pool.spare = nullptr;
+            g_state_pool.size  = n_bytes;
+        }
+        std::swap(p, g_state_pool.spare);
+        if (!g_state_pool.filling) {
+            g_state_pool.filling = true;
+            refill = true;
+        }
+    }
+    ::operator delete(stale);
+    if (refill) {
+        std::thread(state_pool_refill, n_bytes).detach();
+    }
+    return p ? p : ::operator new(n_bytes);
+}
+
+void common_state_free(void * p, size_t n_bytes) {
+    if (p != nullptr && state_pool_enabled() && n_bytes >= state_pool_min) {
+        // a freed buffer is already warm: keep it as the spare when one is missing
+        std::lock_guard<std::mutex> lock(g_state_pool.mtx);
+        if (g_state_pool.spare == nullptr && g_state_pool.size == n_bytes) {
+            g_state_pool.spare = p;
+            return;
+        }
+    }
+    ::operator delete(p);
 }
 
 void common_prompt_checkpoint::update_tgt(
