@@ -4631,7 +4631,12 @@ private:
                             const auto pos = slot.prompt.n_tokens();
                             const auto & checkpoints = slot.prompt.checkpoints;
 
-                            if (pos == last_user_pos || checkpoints.empty() || pos > checkpoints.back()->n_tokens + params_base.checkpoint_min_step) {
+                            // hc104: LLAMA_CKPT_SHORT_MERGE=N skips the last-user-start split when <= N prompt tokens
+                            // remain; each split is an extra forward that re-streams cold MoE experts over PCIe, and the
+                            // "4 before end" checkpoint below still covers next-turn reuse
+                            static const int short_merge = [] { const char * e = std::getenv("LLAMA_CKPT_SHORT_MERGE"); return e ? std::atoi(e) : 0; }();
+                            const bool merge = pos == last_user_pos && short_merge > 0 && slot.task->n_tokens() - pos <= short_merge;
+                            if (!merge && (pos == last_user_pos || checkpoints.empty() || pos > checkpoints.back()->n_tokens + params_base.checkpoint_min_step)) {
                                 break;
                             }
                         }
