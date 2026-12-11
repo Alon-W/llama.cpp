@@ -422,13 +422,23 @@ static void ggml_vk_submit_sync(vk_device & device, vk_context & subctx) {
         memset(mset.dst, mset.val, mset.n);
     }
 
+    // hc105 probe: GGML_VK_SYNC_TIMING=1 logs gpu wait vs out-memcpy time of large readbacks
+    static const bool timing = getenv("GGML_VK_SYNC_TIMING") != nullptr;
+    const int64_t t0 = timing ? ggml_time_us() : 0;
     ggml_vk_submit(subctx, device->fence);
     VK_CHECK(device->device.waitForFences({ device->fence }, true, UINT64_MAX), "vk_submit_sync waitForFences", device);
     device->device.resetFences({ device->fence });
     ggml_vk_queue_command_pools_cleanup(device);
+    const int64_t t1 = timing ? ggml_time_us() : 0;
 
+    size_t n_out = 0;
     for (auto & cpy : subctx->out_memcpys) {
         memcpy(cpy.dst, cpy.src, cpy.n);
+        n_out += cpy.n;
+    }
+    if (timing && n_out >= (16u << 20)) {
+        GGML_LOG_INFO("hc105 vk readback %.2f MiB in %zu copies: gpu %.2f ms memcpy %.2f ms\n", n_out/1048576.0,
+                      subctx->out_memcpys.size(), (t1 - t0)/1000.0, (ggml_time_us() - t1)/1000.0);
     }
 }
 
