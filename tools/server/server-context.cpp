@@ -4710,7 +4710,7 @@ private:
                         slot.stats.n_gen = 0;
                         slot.i_batch     = batch.size() - 1;
 
-                        if (do_checkpoint && use_ckpt_tail() && slot.task->n_tokens() > 4) {
+                        if (do_checkpoint && use_ckpt_tail() && n_tokens_cur > 4) { // a 4-token batch starts at its own checkpoint
                             slot.ckpt_tail = 4;
                             llama_set_rs_tail(ctx_tgt, slot.ckpt_tail);
                         }
