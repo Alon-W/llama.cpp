@@ -2454,7 +2454,8 @@ void common_prompt_checkpoint::update_pos(
 // ~3 ms into warm memory. LLAMA_STATE_PREFAULT=1 keeps one warm spare of the last large size and refills it off the critical path
 static struct {
     std::mutex mtx;
-    size_t     size    = 0;       // last large size requested
+    size_t     size    = 0;       // pooled size: a large size seen again within two requests
+    size_t     last[2] = {0, 0};  // last two large sizes requested
     void *     spare   = nullptr; // warm buffer of `size` bytes
     bool       filling = false;
 } g_state_pool;
@@ -2489,7 +2490,14 @@ void * common_state_alloc(size_t n_bytes) {
     bool refill  = false;
     {
         std::lock_guard<std::mutex> lock(g_state_pool.mtx);
+        const bool seen = g_state_pool.last[0] == n_bytes || g_state_pool.last[1] == n_bytes;
+        g_state_pool.last[1] = g_state_pool.last[0];
+        g_state_pool.last[0] = n_bytes;
         if (g_state_pool.size != n_bytes) {
+            // one-off sizes (e.g. prompt cache saves) must not evict the checkpoint spare
+            if (!seen) {
+                return ::operator new(n_bytes);
+            }
             stale = g_state_pool.spare;
             g_state_pool.spare = nullptr;
             g_state_pool.size  = n_bytes;
