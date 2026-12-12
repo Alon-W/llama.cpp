@@ -1637,6 +1637,10 @@ json oaicompat_chat_params_parse(
     } else if (!enable_thinking_kwarg.empty() && enable_thinking_kwarg[0] == '"') {
         throw std::invalid_argument("invalid type for \"enable_thinking\" (expected boolean, got string)");
     }
+    // a request that turns thinking off overrides a default reasoning_effort (templates such as Swift-Qwen4 reject the pair)
+    if (enable_thinking_kwarg == "false" && !chat_template_kwargs_object.contains("reasoning_effort")) {
+        inputs.chat_template_kwargs.erase("reasoning_effort");
+    }
 
     // Parse the OAI "reasoning_effort" field; "none" (or "off") disables reasoning.
     if (body.contains("reasoning_effort")) {
