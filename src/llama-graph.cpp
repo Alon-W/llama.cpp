@@ -2581,6 +2581,15 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         weights = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens);
 
         ggml_tensor * weights_sum = ggml_sum_rows(ctx0, weights); // [1, n_tokens]
+
+        // hc111: token alpha (Ebing & Glavas, EMNLP 2026, Eq. 4) for a changed top-k: normalise by the mass of the
+        // training top-k, so with more experts than in training the trained top-k keep their weights and the rest add on
+        static const int k_train = []() { const char * e = getenv("LLAMA_MOE_K_TRAIN"); return e ? atoi(e) : 0; }();
+        if (k_train > 0 && k_train < n_expert_used) {
+            ggml_tensor * top = ggml_argsort_top_k(ctx0, weights, k_train); // [k_train, n_tokens]
+            ggml_tensor * w_top = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, weights, 1, n_expert_used, n_tokens), top);
+            weights_sum = ggml_sum_rows(ctx0, ggml_reshape_2d(ctx0, w_top, k_train, n_tokens));
+        }
         cb(weights_sum, "ffn_moe_weights_sum", il);
 
         if (arch == LLM_ARCH_DEEPSEEK41) {
