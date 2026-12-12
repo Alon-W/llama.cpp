@@ -1598,6 +1598,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             std::vector<float>   probs;
             std::vector<int32_t> sorted_idx;
+            std::vector<float>   conf; // hc110: draft confidence per position for the cost-model width pick
 
             int32_t predecessor = 0;
             for (int32_t i = 1; i < n_block_tokens; ++i) {
@@ -1607,7 +1608,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
                 predecessor = (int32_t) std::distance(scores,
                         std::max_element(scores, scores + top_k));
-                if (params.p_min > 0.0f || sample) {
+                if (params.p_min > 0.0f || sample || !df2_cost().empty()) {
                     // softmax(scores / temp) at the argmax, i.e. 1 / sum(exp((s_k - s_max) / temp))
                     probs.resize(top_k);
                     float sum = 0.0f;
@@ -1618,6 +1619,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     if (1.0f / sum < params.p_min) {
                         break;
                     }
+                    conf.push_back(1.0f / sum);
                     for (int32_t k = 0; k < top_k; ++k) {
                         probs[k] /= sum;
                     }
@@ -1649,6 +1651,25 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 result.push_back((llama_token) row[predecessor]);
             }
 
+            // hc110 (after Betelgeuse's adaptive DFlash2): keep the prefix width w that maximises expected committed
+            // tokens per ms, 1 + sum_k prod(conf_1..k), over the measured verify time of width w (w = 0: no draft)
+            if (const auto & t = df2_cost(); !t.empty() && conf.size() == result.size()) {
+                size_t best_w = 0;
+                double e = 1.0, prod = 1.0, best = 1.0 / t[0];
+                for (size_t w = 1; w <= result.size() && w < t.size(); ++w) {
+                    prod *= conf[w - 1];
+                    e += prod;
+                    if (e / t[w] > best) {
+                        best = e / t[w];
+                        best_w = w;
+                    }
+                }
+                result.resize(best_w);
+                if (sample) {
+                    dp.result_q->resize(best_w);
+                }
+            }
+
             if (result.size() < (size_t) params.n_min) {
                 result.clear();
                 if (sample) {
@@ -1656,6 +1677,25 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 }
             }
         }
+    }
+
+    // LLAMA_DF2_COST="t0,t1,...": ms per decode round verifying w drafted tokens
+    static const std::vector<double> & df2_cost() {
+        static const std::vector<double> t = []() {
+            std::vector<double> v;
+            if (const char * e = std::getenv("LLAMA_DF2_COST")) {
+                for (const char * c = e; *c; ) {
+                    char * end;
+                    const double x = std::strtod(c, &end);
+                    if (end == c || x <= 0.0) { v.clear(); break; }
+                    v.push_back(x);
+                    c = *end == ',' ? end + 1 : end;
+                    if (end == c) { break; }
+                }
+            }
+            return v;
+        }();
+        return t;
     }
 };
 

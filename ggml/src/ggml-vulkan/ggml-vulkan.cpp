@@ -10547,9 +10547,10 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                               ctx->device->architecture != AMD_RDNA3 &&
                               ctx->device->architecture != AMD_RDNA4 && !ctx->device->uma;
         if (direct_sparse && !disable_union4 && ctx->device->pipeline_fa_sparse_union4 != nullptr &&
-            tuning_params.path == FA_SCALAR && neq1 >= 4 && (neq1 % 4) == 0 && nem2 <= 1 &&
+            tuning_params.path == FA_SCALAR && neq1 > 8 && (neq1 % 4) == 0 && nem2 <= 1 &&
             gqa_ratio == 8 && HSK == 256 && HSV == 256 && n_kv_max <= 2052 &&
             (nbq1 % 16) == 0 && (nbq2 % 16) == 0) {
+            // hc110: not for speculative verify batches (4 or 8 tokens): there it is ~10x slower than the per-token sparse path
             // Multi-token union-sparse FA: group 4 consecutive query tokens (32 rows = Br) over the
             // exact union of their selected KV cells (4-bit membership mask in bits 24..27).
             use_sparse_union4 = true;
