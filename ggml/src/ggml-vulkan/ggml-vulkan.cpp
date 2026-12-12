@@ -9545,6 +9545,7 @@ struct vk_hot_expert_state {
     bool enabled = false;
     std::string dump_path;
     uint32_t k_hot = 0;
+    size_t env_budget_bytes = 0;
     size_t budget_bytes = 0;
     int max_layer = 63;
     std::unordered_map<int, std::vector<int>> layer_order;
@@ -9600,6 +9601,7 @@ static void ggml_vk_hot_experts_evict_buffer(ggml_backend_buffer_t buffer) {
     }
     if (st.entries.empty()) {
         st.auto_layer_k.clear();
+        st.budget_bytes = st.env_budget_bytes;
     }
 }
 
@@ -9616,7 +9618,8 @@ static const vk_hot_expert_entry * ggml_vk_get_hot_experts(
         if (const char * bm = getenv("LLAMA_VK_HOT_BUDGET_MIB"); bm && *bm) {
             long v = atol(bm);
             if (v > 0) {
-                st.budget_bytes = (size_t)v * 1024ULL * 1024ULL;
+                st.env_budget_bytes = (size_t)v * 1024ULL * 1024ULL;
+                st.budget_bytes = st.env_budget_bytes;
             }
         }
         const char * e = getenv("LLAMA_VK_HOT_EXPERTS");
@@ -9696,20 +9699,21 @@ static const vk_hot_expert_entry * ggml_vk_get_hot_experts(
             req_k = ait->second;
         } else {
             if (st.auto_layer_k.empty()) {
-                // hc108: other processes (desktop) share VRAM; a fixed budget that overcommits gets buffers evicted to GTT (3x slower prefill)
+                st.budget_bytes = st.env_budget_bytes;
+                // hc108/hc114: other processes (desktop) share VRAM; a fixed budget that overcommits gets buffers evicted to GTT (3x slower prefill)
                 if (const char * mm = getenv("LLAMA_VK_HOT_FREE_MARGIN_MIB"); mm && *mm) {
                     size_t vfree = 0, vtotal = 0;
                     ggml_backend_vk_get_device_memory((int) ctx->device->idx, &vfree, &vtotal);
                     const size_t margin = (size_t) atol(mm) << 20;
                     const size_t cap = vfree > margin ? vfree - margin : 0;
                     std::cerr << "ggml_vulkan: hc108 hot budget " << (st.budget_bytes >> 20) << " MiB, free " << (vfree >> 20)
-                              << " MiB, margin " << (margin >> 20) << " MiB -> " << (std::min(st.budget_bytes, cap) >> 20) << " MiB" << std::endl;
+                              << " MiB (total " << (vtotal >> 20) << " MiB), margin " << (margin >> 20) << " MiB -> " << (std::min(st.budget_bytes, cap) >> 20) << " MiB" << std::endl;
                     st.budget_bytes = std::max<size_t>(std::min(st.budget_bytes, cap), 1);
                 }
             }
             const size_t per_tensor = st.budget_bytes / (size_t)(3 * (st.max_layer + 1));
             const size_t exp_b = src0->nb[2];
-            uint32_t ak = exp_b > 0 ? (uint32_t)std::min<uint64_t>(232ULL, std::max<uint64_t>(1ULL, per_tensor / exp_b)) : st.k_hot;
+            uint32_t ak = exp_b > 0 ? (uint32_t)std::min<uint64_t>(256ULL, std::max<uint64_t>(1ULL, per_tensor / exp_b)) : st.k_hot;
             st.auto_layer_k[il] = ak;
             req_k = ak;
         }

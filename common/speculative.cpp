@@ -1619,7 +1619,6 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     if (1.0f / sum < params.p_min) {
                         break;
                     }
-                    conf.push_back(1.0f / sum);
                     for (int32_t k = 0; k < top_k; ++k) {
                         probs[k] /= sum;
                     }
@@ -1647,6 +1646,10 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     for (int32_t k = 0; k < top_k; ++k) {
                         q.push_back({ (llama_token) row[k], scores[k], probs[k] });
                     }
+                }
+                if (!params.cost.empty()) {
+                    // hc114: record the probability of the actually chosen token (sampled or argmax), not always argmax
+                    conf.push_back(probs[predecessor]);
                 }
                 result.push_back((llama_token) row[predecessor]);
             }

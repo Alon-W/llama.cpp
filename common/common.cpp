@@ -23,6 +23,7 @@
 #include <cstring>
 #include <ctime>
 #include <filesystem>
+#include <condition_variable>
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -2450,14 +2451,61 @@ void common_prompt_checkpoint::update_pos(
     this->pos_max  = pos_max;
 }
 
-// hc105: a fresh multi-MiB buffer page-faults (kernel zeroing) during the checkpoint memcpy: 6-33 ms for 73 MiB instead of
-// ~3 ms into warm memory. LLAMA_STATE_PREFAULT=1 keeps one warm spare of the last large size and refills it off the critical path
-static struct {
-    std::mutex mtx;
-    size_t     size    = 0;       // pooled size: a large size seen again within two requests
-    size_t     last[2] = {0, 0};  // last two large sizes requested
-    void *     spare   = nullptr; // warm buffer of `size` bytes
-    bool       filling = false;
+// hc105/hc114: a fresh multi-MiB buffer page-faults (kernel zeroing) during the checkpoint memcpy: 6-33 ms for 73 MiB instead of
+// ~3 ms into warm memory. LLAMA_STATE_PREFAULT=1 keeps one warm spare of the last large size and refills it on a joinable worker
+static struct state_pool_t {
+    std::mutex              mtx;
+    std::condition_variable cv;
+    std::thread             worker;
+    size_t                  size       = 0;       // pooled size: a large size seen again within two requests
+    size_t                  last[2]    = {0, 0};  // last two large sizes requested
+    void *                  spare      = nullptr; // warm buffer of `size` bytes
+    size_t                  want_fill  = 0;       // non-zero when worker should allocate & prefault
+    bool                    stop       = false;
+
+    void start_locked() {
+        if (worker.joinable()) {
+            return;
+        }
+        worker = std::thread([this]() {
+            for (;;) {
+                size_t n = 0;
+                {
+                    std::unique_lock<std::mutex> lock(mtx);
+                    cv.wait(lock, [this]() { return stop || want_fill != 0; });
+                    if (stop) {
+                        break;
+                    }
+                    n = want_fill;
+                    want_fill = 0;
+                }
+                void * p = ::operator new(n);
+                memset(p, 0, n); // fault in every page now
+                {
+                    std::lock_guard<std::mutex> lock(mtx);
+                    if (!stop && spare == nullptr && size == n) {
+                        spare = p;
+                        p = nullptr;
+                    }
+                }
+                ::operator delete(p);
+            }
+        });
+    }
+
+    ~state_pool_t() {
+        void * leftover = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            stop = true;
+            std::swap(leftover, spare);
+        }
+        cv.notify_all();
+        if (worker.joinable()) {
+            worker.join();
+        }
+        ::operator delete(leftover);
+    }
 } g_state_pool;
 
 static constexpr size_t state_pool_min = 16u << 20;
@@ -2467,29 +2515,18 @@ static bool state_pool_enabled() {
     return en;
 }
 
-static void state_pool_refill(size_t n) {
-    void * p = ::operator new(n);
-    memset(p, 0, n); // fault in every page now
-    {
-        std::lock_guard<std::mutex> lock(g_state_pool.mtx);
-        g_state_pool.filling = false;
-        if (g_state_pool.spare == nullptr && g_state_pool.size == n) {
-            g_state_pool.spare = p;
-            return;
-        }
-    }
-    ::operator delete(p);
-}
-
 void * common_state_alloc(size_t n_bytes) {
     if (!state_pool_enabled() || n_bytes < state_pool_min) {
         return ::operator new(n_bytes);
     }
     void * p     = nullptr;
     void * stale = nullptr;
-    bool refill  = false;
+    bool notify  = false;
     {
         std::lock_guard<std::mutex> lock(g_state_pool.mtx);
+        if (g_state_pool.stop) {
+            return ::operator new(n_bytes);
+        }
         const bool seen = g_state_pool.last[0] == n_bytes || g_state_pool.last[1] == n_bytes;
         g_state_pool.last[1] = g_state_pool.last[0];
         g_state_pool.last[0] = n_bytes;
@@ -2503,14 +2540,15 @@ void * common_state_alloc(size_t n_bytes) {
             g_state_pool.size  = n_bytes;
         }
         std::swap(p, g_state_pool.spare);
-        if (!g_state_pool.filling) {
-            g_state_pool.filling = true;
-            refill = true;
+        if (g_state_pool.spare == nullptr && g_state_pool.want_fill == 0) {
+            g_state_pool.start_locked();
+            g_state_pool.want_fill = n_bytes;
+            notify = true;
         }
     }
     ::operator delete(stale);
-    if (refill) {
-        std::thread(state_pool_refill, n_bytes).detach();
+    if (notify) {
+        g_state_pool.cv.notify_one();
     }
     return p ? p : ::operator new(n_bytes);
 }
@@ -2519,7 +2557,7 @@ void common_state_free(void * p, size_t n_bytes) {
     if (p != nullptr && state_pool_enabled() && n_bytes >= state_pool_min) {
         // a freed buffer is already warm: keep it as the spare when one is missing
         std::lock_guard<std::mutex> lock(g_state_pool.mtx);
-        if (g_state_pool.spare == nullptr && g_state_pool.size == n_bytes) {
+        if (!g_state_pool.stop && g_state_pool.spare == nullptr && g_state_pool.size == n_bytes) {
             g_state_pool.spare = p;
             return;
         }

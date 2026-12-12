@@ -9,7 +9,6 @@
 #include <stdexcept>
 #include <cerrno>
 #include <algorithm>
-#include <future>
 
 #ifdef __has_include
     #if __has_include(<unistd.h>)
@@ -547,15 +546,9 @@ struct llama_file::impl {
         // stage through a bounded buffer, so that a large tensor is not held in memory twice while it loads
         const size_t buffer_size = std::min<size_t>(bytes_to_read, LLAMA_DIRECT_IO_BUFFER_SIZE);
 
-        // hc104: multi-chunk reads use two buffers, so the next chunk's read() overlaps this chunk's memcpy
-        const int n_bufs = bytes_to_read > buffer_size ? 2 : 1;
-        void * raw_buffer[2] = { nullptr, nullptr };
-        int ret = 0;
-        for (int i = 0; i < n_bufs && ret == 0; ++i) {
-            ret = posix_memalign(&raw_buffer[i], alignment, buffer_size);
-        }
+        void * raw_buffer = nullptr;
+        int ret = posix_memalign(&raw_buffer, alignment, buffer_size);
         if (ret != 0) {
-            free(raw_buffer[0]);
             LLAMA_LOG_WARN("%s: file '%s' falling back to buffered I/O due to %s\n",
                            __func__, fname.c_str(), strerror(ret));
             close(fd);
@@ -570,34 +563,22 @@ struct llama_file::impl {
         struct aligned_buffer_deleter {
             void operator()(void * p) const { free(p); }
         };
-        std::unique_ptr<void, aligned_buffer_deleter> buffer0(raw_buffer[0]);
-        std::unique_ptr<void, aligned_buffer_deleter> buffer1(raw_buffer[1]);
-        void * bufs[2] = { buffer0.get(), buffer1.get() };
+        std::unique_ptr<void, aligned_buffer_deleter> buffer(raw_buffer);
 
         seek(aligned_offset, SEEK_SET);
 
         size_t skip   = offset_from_alignment;
         size_t copied = 0;
-        size_t n      = std::min(buffer_size, bytes_to_read);
-        read_raw_unsafe(bufs[0], n);
-        for (size_t done = 0, i = 0; done < bytes_to_read; ++i) {
-            // only the helper thread touches the fd while it runs; get() rethrows its read errors
-            const size_t n_next = std::min(buffer_size, bytes_to_read - done - n);
-            std::future<void> next;
-            if (n_next > 0) {
-                next = std::async(std::launch::async, [this, p = bufs[(i + 1) % 2], n_next] { read_raw_unsafe(p, n_next); });
-            }
+        for (size_t done = 0; done < bytes_to_read; ) {
+            const size_t n = std::min(buffer_size, bytes_to_read - done);
+            read_raw_unsafe(buffer.get(), n);
 
             const size_t count = std::min(n - skip, len - copied);
-            memcpy(reinterpret_cast<char *>(dest) + copied, reinterpret_cast<char *>(bufs[i % 2]) + skip, count);
+            memcpy(reinterpret_cast<char *>(dest) + copied, reinterpret_cast<char *>(buffer.get()) + skip, count);
 
             copied += count;
             skip    = 0;
             done   += n;
-            n       = n_next;
-            if (next.valid()) {
-                next.get();
-            }
         }
 
         seek(offset + len, SEEK_SET);
