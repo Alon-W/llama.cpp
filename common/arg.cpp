@@ -4281,6 +4281,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_P_MIN"));
     add_opt(common_arg(
+        {"--spec-draft-cost"}, "T0,T1,...",
+        "DFlash2: measured ms per decode round when verifying 0, 1, ... drafted tokens; each round keeps the draft prefix with the most expected tokens per ms (default: off)",
+        [](common_params & params, const std::string & value) {
+            params.speculative.draft.cost.clear();
+            for (const auto & t : string_split<std::string>(value, ',')) {
+                const double x = std::stod(t);
+                if (x <= 0.0) {
+                    throw std::invalid_argument("cost values must be > 0");
+                }
+                params.speculative.draft.cost.push_back(x);
+            }
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SPEC_DRAFT_COST"));
+    add_opt(common_arg(
         {"--spec-draft-backend-sampling"},
         {"--no-spec-draft-backend-sampling"},
         string_format("offload draft sampling to the backend (default: %s)",

@@ -347,6 +347,7 @@ struct common_params_speculative_draft {
 
     float p_split = 0.1f; // speculative decoding split probability
     float p_min   = 0.0f; // minimum speculative decoding probability (greedy)
+    std::vector<double> cost; // DFlash2: ms per decode round verifying 0..N drafted tokens; picks the draft width with the most tokens per ms (hc110)
 
     bool backend_sampling = true; // offload draft sampling to the backend (default: on)
 
