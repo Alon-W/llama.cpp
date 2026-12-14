@@ -1012,6 +1012,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     // inject target features from the target's device buffer instead of host copies (env LLAMA_DFLASH_DEV=0 disables)
     bool use_dev_features = false;
 
+    // hc119: prefill window skip (mirrors MTP's skip_below so DFlash2 doesn't ingest 240K+ prompt tokens when capped via LLAMA_DFLASH_N_CTX)
+    std::vector<llama_pos> skip_below;
+
     common_speculative_impl_draft_dflash(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH)
     {
@@ -1052,6 +1055,7 @@ protected:
         n_embd_tgt    = llama_model_n_embd(model_tgt);
         n_embd_dec    = llama_model_n_embd(model_dft);
         n_embd_enc    = (int32_t) target_layer_ids_n * n_embd_tgt;
+        skip_below.assign(n_seq, -1);
 
         // read the trained block size from the dflash.block_size metadata key
         block_size = 16;
@@ -1179,6 +1183,12 @@ public:
         }
     }
 
+    void set_prefill_skip(llama_seq_id seq_id, llama_pos pos_below) override {
+        if (seq_id >= 0 && seq_id < (llama_seq_id) skip_below.size()) {
+            skip_below[seq_id] = pos_below;
+        }
+    }
+
     bool process(const common_batch & batch_in) override {
         if (batch_in.size() <= 0) {
             return true;
@@ -1226,6 +1236,25 @@ public:
             const bool pos_pinned = batch_in.tokens[i_batch_beg[seq_id]].pos[0] == batch_in.tokens[i_batch_end[seq_id]].pos[0];
             if (has_embeddings && n_rows > 1 && pos_pinned) {
                 continue;
+            }
+
+            // hc119: prefill window skip + sliding KV eviction when ctx_dft is capped (LLAMA_DFLASH_N_CTX < target n_ctx)
+            const llama_pos sb = (seq_id >= 0 && seq_id < (llama_seq_id) skip_below.size()) ? skip_below[seq_id] : -1;
+            const llama_pos p_last = batch_in.tokens[i_batch_end[seq_id]].pos[0];
+            if (sb > 0 && p_last < sb) {
+                llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
+                continue;
+            }
+            const uint32_t n_ctx_dft = llama_n_ctx(ctx_dft);
+            const uint32_t n_ctx_tgt = llama_n_ctx(ctx_tgt);
+            if (n_ctx_dft < n_ctx_tgt) {
+                auto * mem_dft = llama_get_memory(ctx_dft);
+                const llama_pos p_min = llama_memory_seq_pos_min(mem_dft, seq_id);
+                const int32_t margin = std::max<int32_t>(n_rows + block_size + 64, 512);
+                if (p_min >= 0 && (p_last - p_min + margin) >= (int32_t) n_ctx_dft) {
+                    const llama_pos p_cut = std::max(p_min + 1, p_last - (llama_pos) (n_ctx_dft / 2));
+                    llama_memory_seq_rm(mem_dft, seq_id, p_min, p_cut);
+                }
             }
 
             for (int32_t offset = 0; offset < n_rows; offset += n_ubatch) {
@@ -3306,10 +3335,17 @@ common_speculative_init_result::common_speculative_init_result(
         cparams.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
     }
 
-    // the draft context holds as many tokens per sequence as the target context, unless LLAMA_MTP_N_CTX caps it (e.g. with LLAMA_MTP_PREFILL_WINDOW)
+    // the draft context holds as many tokens per sequence as the target context, unless LLAMA_MTP_N_CTX / LLAMA_DFLASH_N_CTX caps it
     cparams.n_ctx = llama_n_ctx(ctx_tgt);
     if (spec_mtp && !has_draft) {
         if (const char * e = std::getenv("LLAMA_MTP_N_CTX")) {
+            const uint32_t cap = (uint32_t) std::atoi(e);
+            if (cap > 0 && cap < cparams.n_ctx) {
+                cparams.n_ctx = cap;
+            }
+        }
+    } else if (has_draft) {
+        if (const char * e = std::getenv("LLAMA_DFLASH_N_CTX")) {
             const uint32_t cap = (uint32_t) std::atoi(e);
             if (cap > 0 && cap < cparams.n_ctx) {
                 cparams.n_ctx = cap;

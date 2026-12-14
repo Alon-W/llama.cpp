@@ -9652,6 +9652,13 @@ static void ggml_vk_hot_experts_check_pressure(ggml_backend_vk_context * ctx) {
         const size_t need = tgt_free > vfree ? (tgt_free - vfree) : 0;
         ctx->device->device.waitIdle();
         size_t freed = 0;
+        // hc119: release cold-prefetch staging ring first before dropping any hot-expert layers
+        if (ctx->pf_staging) {
+            freed += ctx->pf_staging->size;
+            ctx->pf_staging.reset();
+            ctx->pf_slot_size = 0;
+            ctx->pf_slot_free[0] = ctx->pf_slot_free[1] = ctx->pf_slot_free[2] = 0;
+        }
         int cur_max = st.dyn_max_layer;
         while (cur_max >= 0 && freed < need) {
             bool any = false;
@@ -9676,7 +9683,7 @@ static void ggml_vk_hot_experts_check_pressure(ggml_backend_vk_context * ctx) {
             if (!any && cur_max < 0) break;
         }
         std::cerr << "ggml_vulkan: hc116 dynamic hot shrink: free " << (vfree >> 20)
-                  << " MiB < 450 MiB -> max_layer " << st.dyn_max_layer << " -> " << cur_max
+                  << " MiB < " << (min_free >> 20) << " MiB -> max_layer " << st.dyn_max_layer << " -> " << cur_max
                   << " (freed " << (freed >> 20) << " MiB)" << std::endl;
         st.dyn_max_layer = cur_max;
     } else if (vfree > grow_free && st.dyn_max_layer < st.max_layer) {
@@ -9689,7 +9696,7 @@ static void ggml_vk_hot_experts_check_pressure(ggml_backend_vk_context * ctx) {
         const int n_grow = (int)std::max<size_t>(1, avail / per_layer);
         const int next_max = std::min(st.max_layer, st.dyn_max_layer + n_grow);
         std::cerr << "ggml_vulkan: hc116 dynamic hot grow: free " << (vfree >> 20)
-                  << " MiB > 1150 MiB -> max_layer " << st.dyn_max_layer << " -> " << next_max << std::endl;
+                  << " MiB > " << (grow_free >> 20) << " MiB -> max_layer " << st.dyn_max_layer << " -> " << next_max << std::endl;
         st.dyn_max_layer = next_max;
     }
 }
