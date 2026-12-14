@@ -9560,6 +9560,9 @@ struct vk_hot_expert_state {
     size_t env_budget_bytes = 0;
     size_t budget_bytes = 0;
     int max_layer = 63;
+    int dyn_max_layer = 63;
+    bool dyn_enabled = false;
+    int64_t dyn_last_check_us = 0;
     std::unordered_map<int, std::vector<int>> layer_order;
     std::unordered_map<int, uint32_t> layer_k;
     std::unordered_map<int, uint32_t> auto_layer_k;
@@ -9614,6 +9617,80 @@ static void ggml_vk_hot_experts_evict_buffer(ggml_backend_buffer_t buffer) {
     if (st.entries.empty()) {
         st.auto_layer_k.clear();
         st.budget_bytes = st.env_budget_bytes;
+        st.dyn_max_layer = st.max_layer;
+    }
+}
+
+// hc116-C: Runtime hot-cache shrink/grow on VRAM pressure (LLAMA_VK_HOT_DYNAMIC=1).
+// Prevents mid-session desktop VRAM growth from triggering the 3x RADV eviction cliff.
+static void ggml_vk_hot_experts_check_pressure(ggml_backend_vk_context * ctx) {
+    auto & st = ggml_vk_hot_state();
+    if (!st.initialized || !st.enabled || !st.dyn_enabled) {
+        return;
+    }
+    const int64_t now_us = ggml_time_us();
+    if (now_us - st.dyn_last_check_us < 2000000LL) { // throttle: at most once per 2s
+        return;
+    }
+    std::lock_guard<std::mutex> lk(st.mutex);
+    if (st.entries.empty() || now_us - st.dyn_last_check_us < 2000000LL) {
+        return;
+    }
+    st.dyn_last_check_us = now_us;
+
+    size_t vfree = 0, vtotal = 0;
+    ggml_backend_vk_get_device_memory((int) ctx->device->idx, &vfree, &vtotal);
+    if (vtotal == 0) {
+        return;
+    }
+
+    constexpr size_t min_free  = 250ULL << 20;  // shrink only when free VRAM < 250 MiB (real pressure, not normal MARGIN=1350 prefill)
+    constexpr size_t tgt_free  = 550ULL << 20;  // free enough layers to land at ~550 MiB free
+    constexpr size_t grow_free = 750ULL << 20;  // grow back when free VRAM > 750 MiB (200 MiB hysteresis)
+
+    if (vfree < min_free && st.dyn_max_layer >= 0) {
+        const size_t need = tgt_free > vfree ? (tgt_free - vfree) : 0;
+        ctx->device->device.waitIdle();
+        size_t freed = 0;
+        int cur_max = st.dyn_max_layer;
+        while (cur_max >= 0 && freed < need) {
+            bool any = false;
+            for (auto it = st.entries.begin(); it != st.entries.end(); ) {
+                const char * bp = strstr(it->first->name, "blk.");
+                const int il = bp ? atoi(bp + 4) : -1;
+                if (il == cur_max) {
+                    if (it->second.hot_buf) {
+                        freed += it->second.hot_buf->size;
+                        ggml_vk_destroy_buffer(it->second.hot_buf);
+                    }
+                    if (it->second.hot_map_buf) {
+                        ggml_vk_destroy_buffer(it->second.hot_map_buf);
+                    }
+                    it = st.entries.erase(it);
+                    any = true;
+                } else {
+                    ++it;
+                }
+            }
+            cur_max--;
+            if (!any && cur_max < 0) break;
+        }
+        std::cerr << "ggml_vulkan: hc116 dynamic hot shrink: free " << (vfree >> 20)
+                  << " MiB < 450 MiB -> max_layer " << st.dyn_max_layer << " -> " << cur_max
+                  << " (freed " << (freed >> 20) << " MiB)" << std::endl;
+        st.dyn_max_layer = cur_max;
+    } else if (vfree > grow_free && st.dyn_max_layer < st.max_layer) {
+        // Estimate bytes per layer from an existing entry (3 tensors/layer)
+        size_t per_layer = 180ULL << 20;
+        if (!st.entries.empty() && st.entries.begin()->second.hot_buf) {
+            per_layer = std::max<size_t>(3 * st.entries.begin()->second.hot_buf->size, 64ULL << 20);
+        }
+        const size_t avail = vfree - tgt_free;
+        const int n_grow = (int)std::max<size_t>(1, avail / per_layer);
+        const int next_max = std::min(st.max_layer, st.dyn_max_layer + n_grow);
+        std::cerr << "ggml_vulkan: hc116 dynamic hot grow: free " << (vfree >> 20)
+                  << " MiB > 1150 MiB -> max_layer " << st.dyn_max_layer << " -> " << next_max << std::endl;
+        st.dyn_max_layer = next_max;
     }
 }
 
@@ -9634,6 +9711,9 @@ static const vk_hot_expert_entry * ggml_vk_get_hot_experts(
                 st.budget_bytes = st.env_budget_bytes;
             }
         }
+        if (const char * dm = getenv("LLAMA_VK_HOT_DYNAMIC"); dm && atoi(dm) != 0) {
+            st.dyn_enabled = true;
+        }
         const char * e = getenv("LLAMA_VK_HOT_EXPERTS");
         if (e && *e) {
             std::string s(e);
@@ -9645,6 +9725,7 @@ static const vk_hot_expert_entry * ggml_vk_get_hot_experts(
                 if (c2 != std::string::npos) {
                     st.max_layer = atoi(s.substr(c2 + 1).c_str());
                 }
+                st.dyn_max_layer = st.max_layer;
                 if (FILE * f = fopen(path.c_str(), "r")) {
                     char line[4096];
                     while (fgets(line, sizeof(line), f)) {
@@ -9697,7 +9778,8 @@ static const vk_hot_expert_entry * ggml_vk_get_hot_experts(
         return nullptr;
     }
     const int il = atoi(bp + 4);
-    if (il < 0 || il > st.max_layer || il >= 64) {
+    const int eff_max_layer = st.dyn_enabled ? st.dyn_max_layer : st.max_layer;
+    if (il < 0 || il > eff_max_layer || il >= 64) {
         return nullptr;
     }
     auto oit = st.layer_order.find(il);
@@ -18025,6 +18107,9 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         }
         submit_count++;
     };
+
+    // hc116-C: check dynamic VRAM pressure before planning cold prefetch or recording compute
+    ggml_vk_hot_experts_check_pressure(ctx);
 
     // hc57/hc116: prefill prefetch plan:
     //   GGML_VK_GTT_PREFETCH: full-tensor 3-slot VRAM ring (disables hot cache)
