@@ -24,7 +24,20 @@ ggml_tensor * llama_adapter_cvec::tensor_for(int il) const {
 ggml_tensor * llama_adapter_cvec::apply_to(ggml_context * ctx, ggml_tensor * cur, int  il) const {
     ggml_tensor * layer_dir = tensor_for(il);
     if (layer_dir != nullptr) {
-        cur = ggml_add(ctx, cur, layer_dir);
+        // hc120: LLAMA_CVEC_PROJECT=1 applies orthogonal projection x - r(r.x) (fuses into Vulkan ABLATE kernel)
+        static const bool cvec_proj = []() {
+            const char * e = std::getenv("LLAMA_CVEC_PROJECT");
+            return e && std::atoi(e) != 0;
+        }();
+        if (cvec_proj) {
+            const int64_t n = cur->ne[0];
+            ggml_tensor * r_col = ggml_view_2d(ctx, layer_dir, n, 1, n * sizeof(float), 0);
+            ggml_tensor * r_row = ggml_view_2d(ctx, layer_dir, 1, n, sizeof(float), 0);
+            ggml_tensor * dot   = ggml_mul_mat(ctx, r_col, cur);
+            cur = ggml_sub(ctx, cur, ggml_mul_mat(ctx, r_row, dot));
+        } else {
+            cur = ggml_add(ctx, cur, layer_dir);
+        }
     }
 
     return cur;
