@@ -1189,6 +1189,30 @@ public:
         }
     }
 
+    // hc121: draft KV is purely speculative and capped via LLAMA_DFLASH_N_CTX; never fail a request
+    // on rc == 1 (KV full/fragmented) — evict oldest half and retry, falling back to a metadata clear.
+    static int32_t dflash_decode_with_evict(llama_context * ctx_dft, llama_seq_id seq_id, llama_batch_ext * batch) {
+        int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch);
+        if (rc != 1) {
+            return rc;
+        }
+        auto * mem = llama_get_memory(ctx_dft);
+        if (seq_id >= 0) {
+            const llama_pos p_min = llama_memory_seq_pos_min(mem, seq_id);
+            const llama_pos p_max = llama_memory_seq_pos_max(mem, seq_id);
+            if (p_min >= 0 && p_max > p_min) {
+                const llama_pos p_cut = p_min + std::max<llama_pos>(1, (p_max - p_min) / 2);
+                llama_memory_seq_rm(mem, seq_id, p_min, p_cut);
+                rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch);
+                if (rc != 1) {
+                    return rc;
+                }
+            }
+        }
+        llama_memory_clear(mem, false);
+        return llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch);
+    }
+
     bool process(const common_batch & batch_in) override {
         if (batch_in.size() <= 0) {
             return true;
@@ -1270,7 +1294,7 @@ public:
                         batch_inject.add_embd_row(row, pos_arr, seq_id, false);
                     }
 
-                    const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
+                    const int32_t rc = dflash_decode_with_evict(ctx_dft, seq_id, batch_inject.get());
                     if (rc != 0) {
                         LOG_ERR("%s: llama_process(ctx_dft) failed rc=%d (n_tokens=%d, offset=%d)\n",
                                 __func__, rc, (int) n_chunk, (int) offset);
@@ -1300,7 +1324,7 @@ public:
                     const llama_pos pos_arr[4] = { p, p, p, 0 };
                     batch_inject.add_embd({ features_buf.data() + (size_t) i * n_embd_enc, 1, (size_t) n_embd_enc }, pos_arr, seq_id, false);
                 }
-                const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
+                const int32_t rc = dflash_decode_with_evict(ctx_dft, seq_id, batch_inject.get());
                 if (rc != 0) {
                     LOG_ERR("%s: llama_process(ctx_dft) failed rc=%d (n_tokens=%d, offset=%d)\n",
                             __func__, rc, (int) n_chunk, (int) offset);
@@ -1347,7 +1371,7 @@ public:
         }
 
         // decode all sequence's noise block in a single batch
-        int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        int ret = dflash_decode_with_evict(ctx_dft, n_seq == 1 ? 0 : -1, batch.get());
         if (ret != 0) {
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
             return;
@@ -1472,7 +1496,7 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
         }
 
         // decode all sequence's noise block in a single batch
-        int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        int ret = dflash_decode_with_evict(ctx_dft, n_seq == 1 ? 0 : -1, batch.get());
         if (ret != 0) {
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
             return;
@@ -1593,7 +1617,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         }
 
         // decode all sequence's noise block in a single batch
-        int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        int ret = dflash_decode_with_evict(ctx_dft, n_seq == 1 ? 0 : -1, batch.get());
         if (ret != 0) {
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
             return;
@@ -1798,7 +1822,7 @@ public:
         }
 
         // decode all sequence's noise block in a single batch
-        int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        int ret = dflash_decode_with_evict(ctx_dft, n_seq == 1 ? 0 : -1, batch.get());
         if (ret != 0) {
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
             return;
@@ -2103,6 +2127,30 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         if (seq_id >= 0 && seq_id < (llama_seq_id) skip_below.size()) {
             skip_below[seq_id] = pos_below;
         }
+    }
+
+    // hc121: draft KV is purely speculative and capped via LLAMA_DFLASH_N_CTX; never fail a request
+    // on rc == 1 (KV full/fragmented) — evict oldest half and retry, falling back to a metadata clear.
+    static int32_t dflash_decode_with_evict(llama_context * ctx_dft, llama_seq_id seq_id, llama_batch_ext * batch) {
+        int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch);
+        if (rc != 1) {
+            return rc;
+        }
+        auto * mem = llama_get_memory(ctx_dft);
+        if (seq_id >= 0) {
+            const llama_pos p_min = llama_memory_seq_pos_min(mem, seq_id);
+            const llama_pos p_max = llama_memory_seq_pos_max(mem, seq_id);
+            if (p_min >= 0 && p_max > p_min) {
+                const llama_pos p_cut = p_min + std::max<llama_pos>(1, (p_max - p_min) / 2);
+                llama_memory_seq_rm(mem, seq_id, p_min, p_cut);
+                rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch);
+                if (rc != 1) {
+                    return rc;
+                }
+            }
+        }
+        llama_memory_clear(mem, false);
+        return llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch);
     }
 
     bool process(const common_batch & batch_in) override {
