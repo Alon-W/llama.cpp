@@ -1469,6 +1469,7 @@ struct ggml_backend_vk_context {
     uint64_t pf_slot_free[3] {};         // pf_comp_sem value after the last reader of each slot
     const ggml_tensor * pf_src0 {};      // MUL_MAT_ID src0 redirected to staging for the node being recorded
     size_t pf_src0_off {};
+    bool pf_cold {};                     // hc116: true when pf_staging holds only dense cold experts (0..n_cold-1)
 
     // number of additional consecutive nodes that are being fused with the
     // node currently being processed

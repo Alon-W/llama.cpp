@@ -38,7 +38,7 @@ void main() {
             ids_hot[i]  = e;
             ids_cold[i] = -2;
         } else {
-            if (p.count_en != 0u) {
+            if ((p.count_en & 1u) != 0u) {
                 atomicAdd(exp_counts[e], 1u);
             }
             int slot = hot_map[e];
@@ -47,7 +47,7 @@ void main() {
                 ids_cold[i] = -2;
             } else {
                 ids_hot[i]  = -2;
-                ids_cold[i] = e;
+                ids_cold[i] = ((p.count_en & 2u) != 0u && slot <= -2) ? -(slot + 2) : e;
                 if (p.wg_x0 != 0u) {
                     s_has_cold = 1u;
                 }

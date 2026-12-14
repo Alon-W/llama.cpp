@@ -9043,6 +9043,9 @@ struct vk_hot_expert_entry {
     vk_buffer             count_buf;
     size_t                count_off = 0;
     uint32_t              n_hot = 0;
+    uint32_t              n_cold = 0;
+    size_t                cold_bytes = 0;
+    std::vector<vk::BufferCopy> cold_copies;
 };
 static constexpr size_t VK_HOT_RING_HALF   = 65536;
 static constexpr size_t VK_HOT_RING_STRIDE = 2 * VK_HOT_RING_HALF + 256; // hot + cold + 256B indirect cmd
@@ -9225,8 +9228,9 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
     }();
     const uint32_t nbi1_el_chk = (uint32_t)(nbi1 / ggml_type_size(ids->type));
     const uint32_t n_ids_packed = (uint32_t)(nei0 * nei1);
+    const bool use_cold_pf = (ctx->pf_src0 == src0 && ctx->pf_cold);
     const bool may_use_hot = hot_prefill_en && !qx_needs_dequant && !x_non_contig && !src0_uma &&
-                             ctx->pf_src0 != src0 && src0->ne[2] == 256 &&
+                             (ctx->pf_src0 != src0 || use_cold_pf) && src0->ne[2] == 256 &&
                              ids->nb[0] == ggml_type_size(ids->type) &&
                              get_misalign_bytes(ctx, ids) == 0 &&
                              (size_t)n_ids_packed * sizeof(int32_t) <= VK_HOT_RING_HALF &&
@@ -9279,7 +9283,7 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
     uint64_t x_buf_offset = 0;
     vk_buffer d_Y;
     uint64_t y_buf_offset = 0;
-    if (ctx->pf_src0 == src0) {
+    if (ctx->pf_src0 == src0 && !ctx->pf_cold) {
         // hc57: this expert tensor was prefetched from host GTT into the VRAM staging ring
         d_Qx = ctx->pf_staging;
         qx_buf_offset = ctx->pf_src0_off;
@@ -9335,6 +9339,7 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
         static thread_local vk::Buffer        last_ids_buf_mm = nullptr;
         static thread_local size_t            last_ids_off_mm = 0;
         static thread_local int               last_layer_mm = -1;
+        static thread_local bool              last_remap_cold_mm = false;
         static thread_local vk_subbuffer      last_hot_sub_mm;
         static thread_local vk_subbuffer      last_cold_sub_mm;
         const char * bp_cur = strstr(src0->name, "blk.");
@@ -9343,7 +9348,8 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
                                  ctx->descriptor_set_idx > last_desc_idx_mm &&
                                  d_ids.buffer->buffer == last_ids_buf_mm &&
                                  d_ids.offset == last_ids_off_mm &&
-                                 cur_layer >= 0 && cur_layer == last_layer_mm);
+                                 cur_layer >= 0 && cur_layer == last_layer_mm &&
+                                 last_remap_cold_mm == use_cold_pf);
         if (same_split) {
             d_ids_hot  = last_hot_sub_mm;
             d_ids_cold = last_cold_sub_mm;
@@ -9352,7 +9358,8 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
             d_ids_hot  = { hot_ring, base_off,                    VK_HOT_RING_HALF };
             d_ids_cold = { hot_ring, base_off + VK_HOT_RING_HALF, VK_HOT_RING_HALF };
             const vk_subbuffer d_ind_mm = { hot_ring, base_off + 2 * VK_HOT_RING_HALF, 256 };
-            const std::array<uint32_t, 7> sp_pc = { (uint32_t)nei0, (uint32_t)nei1, nbi1_el_chk, (uint32_t)src0->ne[2], ggml_vk_hot_dump_enabled() ? 1u : 0u, 0u, 0u };
+            const uint32_t sp_flags = (ggml_vk_hot_dump_enabled() ? 1u : 0u) | (use_cold_pf ? 2u : 0u);
+            const std::array<uint32_t, 7> sp_pc = { (uint32_t)nei0, (uint32_t)nei1, nbi1_el_chk, (uint32_t)src0->ne[2], sp_flags, 0u, 0u };
             ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_split_expert_ids,
                 {
                     d_ids,
@@ -9364,13 +9371,14 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
                 },
                 sp_pc, { n_ids_packed, 1, 1 });
             ggml_vk_sync_buffers(ctx, subctx);
-            last_cb_mm       = subctx->s->buffer->buf;
-            last_desc_idx_mm = ctx->descriptor_set_idx;
-            last_ids_buf_mm  = d_ids.buffer->buffer;
-            last_ids_off_mm  = d_ids.offset;
-            last_layer_mm    = cur_layer;
-            last_hot_sub_mm  = d_ids_hot;
-            last_cold_sub_mm = d_ids_cold;
+            last_cb_mm         = subctx->s->buffer->buf;
+            last_desc_idx_mm   = ctx->descriptor_set_idx;
+            last_ids_buf_mm    = d_ids.buffer->buffer;
+            last_ids_off_mm    = d_ids.offset;
+            last_layer_mm      = cur_layer;
+            last_remap_cold_mm = use_cold_pf;
+            last_hot_sub_mm    = d_ids_hot;
+            last_cold_sub_mm   = d_ids_cold;
         }
     }
 
@@ -9379,6 +9387,9 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
     vk_subbuffer expert_count_buf_cold = { ctx->prealloc_split_k, expert_data_stride, expert_data_size };
     const uint64_t max_tiles_hot = (hot != nullptr) ? ggml_vk_mul_mat_id_max_tiles(hot->n_hot, nei0 * nei1, bn) : max_tiles;
     const uint64_t row_ids_offset_hot = 1 + 2 * max_tiles_hot;
+    const uint32_t n_as_cold = (hot != nullptr && use_cold_pf) ? hot->n_cold : (uint32_t)n_as;
+    const uint64_t max_tiles_cold = (hot != nullptr && use_cold_pf) ? ggml_vk_mul_mat_id_max_tiles(n_as_cold, nei0 * nei1, bn) : max_tiles;
+    const uint64_t row_ids_offset_cold = 1 + 2 * max_tiles_cold;
     if (ctx->prealloc_split_k_need_sync) {
         ggml_vk_sync_buffers(ctx, subctx);
     }
@@ -9404,8 +9415,8 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
                                            1u,
                                            (uint32_t)nei0,
                                            0,
-                                           (uint32_t)n_as,
-                                           0, 0, bn, (uint32_t)row_ids_offset,
+                                           n_as_cold,
+                                           0, 0, bn, (uint32_t)row_ids_offset_cold,
                                            (uint32_t)ne01,
                                            (uint32_t)(dst->nb[1] / sizeof(float)),
                                            (uint32_t)(dst->nb[2] / sizeof(float)) };
@@ -9511,11 +9522,12 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
         );
         ggml_vk_matmul_id(
             ctx, subctx, pipeline,
-            { d_X, x_buf_offset, x_range }, { d_Y, y_buf_offset, y_range },
+            use_cold_pf ? vk_subbuffer{ ctx->pf_staging, ctx->pf_src0_off, hot->cold_bytes } : vk_subbuffer{ d_X, x_buf_offset, x_range },
+            { d_Y, y_buf_offset, y_range },
             { d_D, d_buf_offset, d_sz }, vk_subbuffer(d_ids_cold), expert_count_buf_cold,
             ne01, ne21, ne10, ne10, stride_b_y, ne01,
             stride_batch_x, stride_batch_y, ne20*ne21,
-            n_as, nei0, nei1, nei0, ne11, row_ids_offset, max_tiles
+            n_as_cold, nei0, nei1, nei0, ne11, row_ids_offset_cold, max_tiles_cold
         );
     } else {
         ggml_vk_matmul_id(
@@ -9764,6 +9776,18 @@ static const vk_hot_expert_entry * ggml_vk_get_hot_experts(
             copies.push_back(vk::BufferCopy{ d_X.offset + (size_t)e * exp_bytes, (size_t)slot * exp_bytes, exp_bytes });
         }
     }
+    // hc116: assign dense cold slots 0..(256-K-1) encoded as -(cslot+2) in hmap, and prebuild cold BufferCopy list
+    uint32_t cslot = 0;
+    entry.cold_copies.reserve(256 - K);
+    for (int e = 0; e < 256; ++e) {
+        if (hmap[e] == -1) {
+            hmap[e] = -(int32_t)(cslot + 2);
+            entry.cold_copies.push_back(vk::BufferCopy{ d_X.offset + (size_t)e * exp_bytes, (size_t)cslot * exp_bytes, exp_bytes });
+            ++cslot;
+        }
+    }
+    entry.n_cold = cslot;
+    entry.cold_bytes = (size_t)cslot * exp_bytes;
     ggml_vk_buffer_write(entry.hot_map_buf, 0, hmap.data(), 256 * sizeof(int32_t));
     subctx->s->buffer->buf.copyBuffer(d_X.buffer->buffer, entry.hot_buf->buffer, copies);
     vk::MemoryBarrier xfer_bar(vk::AccessFlagBits::eTransferWrite, vk::AccessFlagBits::eShaderRead);
@@ -17837,12 +17861,31 @@ static bool ggml_vk_pf_setup(ggml_backend_vk_context * ctx, size_t slot_bytes) {
 }
 
 // copy the experts of pf node k into slot k % 3 once the slot's last reader is done
-static void ggml_vk_pf_issue(ggml_backend_vk_context * ctx, const ggml_tensor * w, int k, uint64_t * xfer_val) {
+static void ggml_vk_pf_issue(ggml_backend_vk_context * ctx, const ggml_tensor * w, int k, uint64_t * xfer_val, bool cold_only = false) {
     const int slot = k % 3;
     vk_context cctx = ggml_vk_create_context(ctx, ctx->pf_cmd_pool);
     ggml_vk_ctx_begin(ctx->device, cctx);
     vk_buffer src = ((ggml_backend_vk_buffer_context *) w->buffer->context)->dev_buffer;
-    ggml_vk_buffer_copy_async(cctx, ctx->pf_staging, slot * ctx->pf_slot_size, src, vk_tensor_offset(w) + w->view_offs, ggml_nbytes(w));
+    const size_t dst_base = (size_t)slot * ctx->pf_slot_size;
+    if (cold_only) {
+        auto & st = ggml_vk_hot_state();
+        std::vector<vk::BufferCopy> copies;
+        {
+            std::lock_guard<std::mutex> lk(st.mutex);
+            auto it = st.entries.find(w);
+            if (it != st.entries.end()) {
+                copies = it->second.cold_copies;
+            }
+        }
+        for (auto & c : copies) {
+            c.dstOffset += dst_base;
+        }
+        if (!copies.empty()) {
+            cctx->s->buffer->buf.copyBuffer(src->buffer, ctx->pf_staging->buffer, copies);
+        }
+    } else {
+        ggml_vk_buffer_copy_async(cctx, ctx->pf_staging, dst_base, src, vk_tensor_offset(w) + w->view_offs, ggml_nbytes(w));
+    }
     ggml_vk_ctx_end(cctx);
     if (ctx->pf_slot_free[slot]) {
         cctx->seqs.back().back().wait_semaphores.push_back({ ctx->pf_comp_sem, ctx->pf_slot_free[slot] });
@@ -17983,18 +18026,31 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         submit_count++;
     };
 
-    // hc57: prefill prefetch plan (GGML_VK_GTT_PREFETCH): stage host-GTT expert tensors through a 3-slot VRAM ring.
+    // hc57/hc116: prefill prefetch plan:
+    //   GGML_VK_GTT_PREFETCH: full-tensor 3-slot VRAM ring (disables hot cache)
+    //   LLAMA_VK_COLD_PREFETCH: cold-only 3-slot VRAM ring (~10-40 MiB, keeps hot cache in VRAM!)
     // Only a win with a DMA transfer queue (RADV_EXPERIMENTAL=transfer_queue): copies on an async compute queue steal CUs from MMQ.
-    static const bool pf_env = getenv("GGML_VK_GTT_PREFETCH") != nullptr;
+    static const bool pf_env      = getenv("GGML_VK_GTT_PREFETCH") != nullptr;
+    static const bool pf_cold_env = !pf_env && getenv("LLAMA_VK_COLD_PREFETCH") != nullptr;
     std::vector<int> pf_nodes;
     std::vector<uint64_t> pf_xfer;
     size_t pf_next = 0;
-    if (pf_env) {
+    if (pf_env || pf_cold_env) {
         size_t slot = 0;
         for (int n = 0; n < cgraph->n_nodes - 1; ++n) {
             if (ggml_vk_pf_candidate(cgraph->nodes[n])) {
-                pf_nodes.push_back(n);
-                slot = std::max(slot, ggml_nbytes(cgraph->nodes[n]->src[0]));
+                if (pf_cold_env) {
+                    auto & st = ggml_vk_hot_state();
+                    std::lock_guard<std::mutex> lk(st.mutex);
+                    auto it = st.entries.find(cgraph->nodes[n]->src[0]);
+                    if (it != st.entries.end() && it->second.n_cold > 0) {
+                        pf_nodes.push_back(n);
+                        slot = std::max(slot, it->second.cold_bytes);
+                    }
+                } else {
+                    pf_nodes.push_back(n);
+                    slot = std::max(slot, ggml_nbytes(cgraph->nodes[n]->src[0]));
+                }
             }
         }
         if (!pf_nodes.empty() && !ggml_vk_pf_setup(ctx, GGML_PAD(slot, 256))) {
@@ -18002,7 +18058,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         }
         pf_xfer.resize(pf_nodes.size());
         for (size_t k = 0; k < std::min<size_t>(3, pf_nodes.size()); ++k) {
-            ggml_vk_pf_issue(ctx, cgraph->nodes[pf_nodes[k]]->src[0], (int) k, &pf_xfer[k]);
+            ggml_vk_pf_issue(ctx, cgraph->nodes[pf_nodes[k]]->src[0], (int) k, &pf_xfer[k], pf_cold_env);
         }
     }
 
@@ -18035,7 +18091,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         while (pf_next < pf_nodes.size() && pf_nodes[pf_next] < i) {
             // folded into an earlier fusion: its slot was never read, keep the copy chain moving
             if (pf_next + 3 < pf_nodes.size()) {
-                ggml_vk_pf_issue(ctx, cgraph->nodes[pf_nodes[pf_next + 3]]->src[0], (int) pf_next + 3, &pf_xfer[pf_next + 3]);
+                ggml_vk_pf_issue(ctx, cgraph->nodes[pf_nodes[pf_next + 3]]->src[0], (int) pf_next + 3, &pf_xfer[pf_next + 3], pf_cold_env);
             }
             pf_next++;
         }
@@ -18055,6 +18111,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             pf_ctx->s->wait_semaphores.push_back({ ctx->pf_xfer_sem, pf_xfer[pf_k] });
             ctx->pf_src0 = cgraph->nodes[i]->src[0];
             ctx->pf_src0_off = (size_t) (pf_k % 3) * ctx->pf_slot_size;
+            ctx->pf_cold = pf_cold_env;
         }
 
         // op_srcs_fused_elementwise indicates whether an op's srcs all contribute to
@@ -18529,6 +18586,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         }
         if (pf_this) {
             ctx->pf_src0 = nullptr;
+            ctx->pf_cold = false;
             if (enqueued && !ctx->compute_ctx.expired()) {
                 vk_context pf_ctx = ctx->compute_ctx.lock();
                 ggml_vk_ctx_end(pf_ctx);
@@ -18542,7 +18600,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             }
             pf_next = (size_t) pf_k + 1;
             if ((size_t) pf_k + 3 < pf_nodes.size()) {
-                ggml_vk_pf_issue(ctx, cgraph->nodes[pf_nodes[pf_k + 3]]->src[0], pf_k + 3, &pf_xfer[pf_k + 3]);
+                ggml_vk_pf_issue(ctx, cgraph->nodes[pf_nodes[pf_k + 3]]->src[0], pf_k + 3, &pf_xfer[pf_k + 3], pf_cold_env);
             }
         }
         i += ctx->num_additional_fused_ops;
